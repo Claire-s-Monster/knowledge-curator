@@ -181,6 +181,8 @@ class Settings(BaseSettings):
         host = self.webhook_host
         if host in ("0.0.0.0", "::"):  # nosec B104
             host = "127.0.0.1"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
         return f"http://{host}:{self.webhook_port}/webhooks/curator"
 
     # Database

@@ -2,12 +2,66 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from loguru import logger
 
 if TYPE_CHECKING:
     from knowledge_curator.clients import KnowledgeBridgeClient
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def normalize_endpoint(url: Any) -> str:
+    """Normalise a URL for comparison.
+
+    Lowercases scheme and host, drops the default port and strips a trailing
+    slash from the path. Unparseable values are returned stripped as-is.
+    """
+    if not isinstance(url, str):
+        return ""
+    raw = url.strip()
+    try:
+        parts = urlsplit(raw)
+        scheme = parts.scheme.lower()
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return raw
+    if not scheme or not host:
+        return raw
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = host
+    if port is not None and port != _DEFAULT_PORTS.get(scheme):
+        netloc = f"{host}:{port}"
+    path = parts.path.rstrip("/")
+    query = f"?{parts.query}" if parts.query else ""
+    return f"{scheme}://{netloc}{path}{query}"
+
+
+async def _delete_rows(
+    bridge: KnowledgeBridgeClient, rows: list[dict[str, Any]], wanted: set[str]
+) -> None:
+    """Best-effort delete; failures only log (next startup collapses leftovers)."""
+    for row in rows:
+        reasons: list[str] = []
+        if not row.get("active", True):
+            reasons.append("inactive")
+        if set(row.get("events") or []) != wanted:
+            reasons.append("events differ")
+        webhook_id = str(row.get("id"))
+        if await bridge.unregister_webhook(webhook_id):
+            logger.info(
+                f"Unregistered webhook {webhook_id} "
+                f"({', '.join(reasons) or 'duplicate'})"
+            )
+        else:
+            logger.warning(
+                f"Failed to unregister webhook {webhook_id}; "
+                "will be retried on next startup"
+            )
 
 
 async def ensure_webhook_registration(
@@ -19,6 +73,9 @@ async def ensure_webhook_registration(
 ) -> str | None:
     """Ensure exactly one correct subscription exists for subscriber+endpoint.
 
+    Never leaves zero active rows: a healthy row is kept and only the others
+    deleted; otherwise the successor is registered before old rows are deleted.
+
     Returns:
         The id of the healthy subscription, or None if the caller should retry.
     """
@@ -27,37 +84,33 @@ async def ensure_webhook_registration(
         logger.warning("Could not list webhooks from knowledge-bridge; will retry")
         return None
 
+    wanted_endpoint = normalize_endpoint(endpoint)
     matches = [
         r
         for r in rows
-        if r.get("subscriber") == subscriber and r.get("endpoint") == endpoint
+        if r.get("subscriber") == subscriber
+        and normalize_endpoint(r.get("endpoint")) == wanted_endpoint
     ]
+    if any(not r.get("id") for r in matches):
+        logger.warning("Matching webhook row has no id; cannot reconcile, will retry")
+        return None
+
     wanted = set(events)
 
-    if len(matches) == 1:
-        row = matches[0]
-        row_events = set(row.get("events") or [])
-        if row.get("active", True) and row_events == wanted:
-            logger.info(f"webhook subscription OK: {row.get('id')}")
-            return str(row.get("id"))
-
-    old_events: set[str] = set()
-    for row in matches:
-        reasons: list[str] = []
-        if not row.get("active", True):
-            reasons.append("inactive")
-        if set(row.get("events") or []) != wanted:
-            reasons.append("events differ")
-        if len(matches) > 1:
-            reasons.append("duplicates")
-        old_events |= set(row.get("events") or [])
-        webhook_id = str(row.get("id"))
-        if not await bridge.unregister_webhook(webhook_id):
-            logger.warning(
-                f"Failed to unregister webhook {webhook_id}; not registering a new one"
-            )
-            return None
-        logger.info(f"Unregistered webhook {webhook_id} ({', '.join(reasons)})")
+    healthy = next(
+        (
+            r
+            for r in matches
+            if r.get("active", True) and set(r.get("events") or []) == wanted
+        ),
+        None,
+    )
+    if healthy is not None:
+        kept_id = str(healthy["id"])
+        others = [r for r in matches if r is not healthy]
+        await _delete_rows(bridge, others, wanted)
+        logger.info(f"webhook subscription OK: {kept_id}")
+        return kept_id
 
     new_id = await bridge.register_webhook(
         subscriber=subscriber, events=events, endpoint=endpoint
@@ -65,6 +118,11 @@ async def ensure_webhook_registration(
     if new_id is None:
         logger.warning("Webhook registration failed; will retry")
         return None
+
+    old_events: set[str] = set()
+    for r in matches:
+        old_events |= set(r.get("events") or [])
+    await _delete_rows(bridge, matches, wanted)
 
     logger.info(
         f"Registered webhook {new_id}: events {sorted(old_events)} -> {sorted(wanted)}"

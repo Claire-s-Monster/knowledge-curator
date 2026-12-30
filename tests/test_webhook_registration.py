@@ -10,7 +10,10 @@ import pytest
 from knowledge_curator.clients import KnowledgeBridgeClient
 from knowledge_curator.config import Settings
 from knowledge_curator.daemon import CuratorDaemon
-from knowledge_curator.webhooks.registration import ensure_webhook_registration
+from knowledge_curator.webhooks.registration import (
+    ensure_webhook_registration,
+    normalize_endpoint,
+)
 
 ENDPOINT = "http://127.0.0.1:4005/webhooks/curator"
 EVENTS = ["learning.staged", "outcome.reported", "curation.requested"]
@@ -77,12 +80,9 @@ class TestEnsureWebhookRegistration:
 
     async def test_duplicates_collapsed(self) -> None:
         bridge = make_bridge([row("wh-1"), row("wh-2")])
-        assert await ensure(bridge) == "wh-new"
-        assert {c.args[0] for c in bridge.unregister_webhook.await_args_list} == {
-            "wh-1",
-            "wh-2",
-        }
-        bridge.register_webhook.assert_awaited_once()
+        assert await ensure(bridge) == "wh-1"
+        bridge.unregister_webhook.assert_awaited_once_with("wh-2")
+        bridge.register_webhook.assert_not_awaited()
 
     async def test_other_subscriber_or_endpoint_untouched(self) -> None:
         bridge = make_bridge(
@@ -100,9 +100,78 @@ class TestEnsureWebhookRegistration:
         assert await ensure(bridge) is None
         bridge.register_webhook.assert_not_awaited()
 
-    async def test_unregister_failure_skips_register(self) -> None:
+    async def test_unregister_failure_still_returns_new_id(self) -> None:
         bridge = make_bridge([row(active=False)])
         bridge.unregister_webhook.return_value = False
+        assert await ensure(bridge) == "wh-new"
+        bridge.register_webhook.assert_awaited_once()
+
+    async def test_register_failure_deletes_nothing(self) -> None:
+        bridge = make_bridge([row(active=False)])
+        bridge.register_webhook.return_value = None
+        assert await ensure(bridge) is None
+        bridge.unregister_webhook.assert_not_awaited()
+
+    async def test_healthy_kept_duplicates_deleted(self) -> None:
+        bridge = make_bridge([row("wh-1"), row("wh-2", active=False)])
+        assert await ensure(bridge) == "wh-1"
+        bridge.unregister_webhook.assert_awaited_once_with("wh-2")
+        bridge.register_webhook.assert_not_awaited()
+
+    async def test_healthy_kept_when_duplicate_delete_fails(self) -> None:
+        bridge = make_bridge([row("wh-1"), row("wh-2")])
+        bridge.unregister_webhook.return_value = False
+        assert await ensure(bridge) == "wh-1"
+        bridge.register_webhook.assert_not_awaited()
+
+    async def test_register_happens_before_delete(self) -> None:
+        bridge = make_bridge([row(active=False)])
+        order: list[str] = []
+
+        async def reg(**_: Any) -> str:
+            order.append("register")
+            return "wh-new"
+
+        async def unreg(_: str) -> bool:
+            order.append("unregister")
+            return True
+
+        bridge.register_webhook = reg
+        bridge.unregister_webhook = unreg
+        assert await ensure(bridge) == "wh-new"
+        assert order == ["register", "unregister"]
+
+    @pytest.mark.parametrize(
+        "variant",
+        [
+            "HTTP://127.0.0.1:4005/webhooks/curator/",
+            "http://127.0.0.1:4005/webhooks/curator/",
+        ],
+    )
+    async def test_endpoint_normalised_match(self, variant: str) -> None:
+        bridge = make_bridge([row(endpoint=variant)])
+        assert await ensure(bridge) == "wh-1"
+        bridge.register_webhook.assert_not_awaited()
+
+    async def test_default_port_and_host_case_normalised(self) -> None:
+        bridge = make_bridge([row(endpoint="http://Curator.Example:80/hook/")])
+        got = await ensure_webhook_registration(
+            bridge,
+            subscriber="curator",
+            endpoint="http://curator.example/hook",
+            events=EVENTS,
+        )
+        assert got == "wh-1"
+        bridge.register_webhook.assert_not_awaited()
+
+    async def test_https_default_port_dropped(self) -> None:
+        assert normalize_endpoint("HTTPS://A.B:443/x/") == "https://a.b/x"
+        assert normalize_endpoint("http://a.b:443/x") == "http://a.b:443/x"
+
+    async def test_matching_row_without_id_returns_none(self) -> None:
+        bad = row()
+        del bad["id"]
+        bridge = make_bridge([bad])
         assert await ensure(bridge) is None
         bridge.register_webhook.assert_not_awaited()
 
@@ -114,6 +183,10 @@ class TestWebhookEndpointSetting:
     @pytest.mark.parametrize("host", ["0.0.0.0", "::"])
     def test_wildcard_host_maps_to_loopback(self, host: str) -> None:
         assert Settings(webhook_host=host).webhook_endpoint == ENDPOINT
+
+    def test_ipv6_host_bracketed(self) -> None:
+        s = Settings(webhook_host="::1")
+        assert s.webhook_endpoint == "http://[::1]:4005/webhooks/curator"
 
     def test_public_url_overrides(self) -> None:
         s = Settings(webhook_public_url="http://curator.example:9/hook")
