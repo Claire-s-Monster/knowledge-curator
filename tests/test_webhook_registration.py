@@ -118,11 +118,25 @@ class TestEnsureWebhookRegistration:
         bridge.unregister_webhook.assert_awaited_once_with("wh-2")
         bridge.register_webhook.assert_not_awaited()
 
-    async def test_healthy_kept_when_duplicate_delete_fails(self) -> None:
+    async def test_active_duplicate_delete_fails_returns_none(self) -> None:
         bridge = make_bridge([row("wh-1"), row("wh-2")])
         bridge.unregister_webhook.return_value = False
-        assert await ensure(bridge) == "wh-1"
+        assert await ensure(bridge) is None
         bridge.register_webhook.assert_not_awaited()
+
+    async def test_inactive_duplicate_delete_fails_still_ok(self) -> None:
+        bridge = make_bridge([row("wh-1"), row("wh-2", active=False)])
+        bridge.unregister_webhook.return_value = False
+        assert await ensure(bridge) == "wh-1"
+
+    async def test_active_stale_delete_fails_after_register_returns_none(
+        self,
+    ) -> None:
+        stale = ["learning.staged"]
+        bridge = make_bridge([row(events=stale)])
+        bridge.unregister_webhook.return_value = False
+        assert await ensure(bridge) is None
+        bridge.register_webhook.assert_awaited_once()
 
     async def test_register_happens_before_delete(self) -> None:
         bridge = make_bridge([row(active=False)])

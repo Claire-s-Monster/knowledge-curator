@@ -43,8 +43,9 @@ def normalize_endpoint(url: Any) -> str:
 
 async def _delete_rows(
     bridge: KnowledgeBridgeClient, rows: list[dict[str, Any]], wanted: set[str]
-) -> None:
-    """Best-effort delete; failures only log (next startup collapses leftovers)."""
+) -> list[dict[str, Any]]:
+    """Delete rows; return the rows that could not be deleted."""
+    failed: list[dict[str, Any]] = []
     for row in rows:
         reasons: list[str] = []
         if not row.get("active", True):
@@ -58,10 +59,16 @@ async def _delete_rows(
                 f"({', '.join(reasons) or 'duplicate'})"
             )
         else:
+            failed.append(row)
             logger.warning(
-                f"Failed to unregister webhook {webhook_id}; "
-                "will be retried on next startup"
+                f"Failed to unregister webhook {webhook_id}; will be retried"
             )
+    return failed
+
+
+def _active_failures(failed: list[dict[str, Any]]) -> bool:
+    """True if any undeleted row is still active (would double-deliver)."""
+    return any(r.get("active", True) for r in failed)
 
 
 async def ensure_webhook_registration(
@@ -108,7 +115,12 @@ async def ensure_webhook_registration(
     if healthy is not None:
         kept_id = str(healthy["id"])
         others = [r for r in matches if r is not healthy]
-        await _delete_rows(bridge, others, wanted)
+        failed = await _delete_rows(bridge, others, wanted)
+        if _active_failures(failed):
+            logger.warning(
+                "Active duplicate webhook(s) could not be deleted; will retry"
+            )
+            return None
         logger.info(f"webhook subscription OK: {kept_id}")
         return kept_id
 
@@ -122,7 +134,13 @@ async def ensure_webhook_registration(
     old_events: set[str] = set()
     for r in matches:
         old_events |= set(r.get("events") or [])
-    await _delete_rows(bridge, matches, wanted)
+    failed = await _delete_rows(bridge, matches, wanted)
+    if _active_failures(failed):
+        logger.warning(
+            f"Registered webhook {new_id} but an active stale row could not be "
+            "deleted; will retry to avoid duplicate deliveries"
+        )
+        return None
 
     logger.info(
         f"Registered webhook {new_id}: events {sorted(old_events)} -> {sorted(wanted)}"
