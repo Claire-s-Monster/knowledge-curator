@@ -163,6 +163,25 @@ class Settings(BaseSettings):
         default=4005,
         description="Webhook server port",
     )
+    webhook_auto_register: bool = Field(
+        default=True,
+        description="Register/repair the knowledge-bridge subscription on startup",
+    )
+    webhook_public_url: str | None = Field(
+        default=None,
+        description=("URL the bridge should POST to; default derived from host/port"),
+    )
+
+    @property
+    def webhook_endpoint(self) -> str:
+        """Effective webhook endpoint the bridge should deliver to."""
+        if self.webhook_public_url:
+            return self.webhook_public_url
+        # Wildcard bind hosts are not routable; deliver to loopback instead.
+        host = self.webhook_host
+        if host in ("0.0.0.0", "::"):  # nosec B104
+            host = "127.0.0.1"
+        return f"http://{host}:{self.webhook_port}/webhooks/curator"
 
     # Database
     db_path: Path = Field(

@@ -41,6 +41,8 @@ from knowledge_curator.tasks import (
     process_feedback,
     review_staged_entry,
 )
+from knowledge_curator.webhooks.models import WebhookEventType
+from knowledge_curator.webhooks.registration import ensure_webhook_registration
 from knowledge_curator.webhooks.server import WebhookServer
 
 
@@ -119,6 +121,12 @@ class CuratorDaemon:
 
         # Start webhook server
         self._tasks.append(asyncio.create_task(self._run_webhook_server()))
+
+        # Ensure the knowledge-bridge subscription (non-blocking, retries)
+        if self.settings.webhook_auto_register and self.bridge_client:
+            self._tasks.append(
+                asyncio.create_task(self._maintain_webhook_registration())
+            )
 
         # Phase 6: Start scheduler
         if self.llm_client and self.task_queue:
@@ -293,6 +301,34 @@ class CuratorDaemon:
             logger.info("Webhook server cancelled")
         except Exception as e:
             logger.exception(f"Webhook server error: {e}")
+
+    async def _maintain_webhook_registration(self) -> None:
+        """Retry webhook registration with backoff until it succeeds."""
+        if self.bridge_client is None:
+            return
+
+        events = [e.value for e in WebhookEventType]
+        endpoint = self.settings.webhook_endpoint
+        delays = (5, 10, 30, 60)
+        attempt = 0
+        while True:
+            try:
+                webhook_id = await ensure_webhook_registration(
+                    self.bridge_client,
+                    subscriber="curator",
+                    endpoint=endpoint,
+                    events=events,
+                )
+            except Exception as e:
+                logger.exception(f"Webhook registration error: {e}")
+                webhook_id = None
+            if webhook_id is not None:
+                logger.info(f"Webhook registered with knowledge-bridge: {webhook_id}")
+                return
+            delay = delays[min(attempt, len(delays) - 1)]
+            attempt += 1
+            logger.warning(f"Webhook registration pending; retrying in {delay}s")
+            await asyncio.sleep(delay)
 
     @property
     def is_shutting_down(self) -> bool:
