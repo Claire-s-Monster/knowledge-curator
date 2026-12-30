@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
+from loguru import logger
 
 from knowledge_curator.config import Settings
 from knowledge_curator.core.models import TaskPriority, TaskType
@@ -249,6 +250,86 @@ class TestWebhookServer:
         data = response.json()
         assert data["status"] == "rejected"
         assert "error" in data
+
+    def test_webhook_unhandled_type_ignored_bridge_format(
+        self, mock_daemon: MagicMock
+    ) -> None:
+        """Well-formed event of an unhandled type is ignored, not rejected."""
+        server = WebhookServer(mock_daemon)
+        messages: list[str] = []
+        sink_id = logger.add(messages.append, level="WARNING")
+
+        try:
+            with TestClient(server.app) as client:
+                server.handlers = MagicMock()
+                server.handlers.handle_event = AsyncMock(return_value="task-x")
+
+                response = client.post(
+                    "/webhooks/curator",
+                    json={
+                        "type": "learning.promoted",
+                        "data": {"entry_id": "e-1"},
+                        "timestamp": "2026-01-04T12:00:00Z",
+                    },
+                )
+        finally:
+            logger.remove(sink_id)
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "ignored"
+        assert data["task_id"] is None
+        assert "learning.promoted" in data["error"]
+        server.handlers.handle_event.assert_not_called()
+        mock_daemon.task_queue.enqueue.assert_not_called()
+        assert any(
+            "Ignoring unhandled webhook event type 'learning.promoted'" in m
+            for m in messages
+        )
+
+    def test_webhook_unhandled_type_ignored_alias_format(
+        self, mock_daemon: MagicMock
+    ) -> None:
+        """The event_type/payload alias form is also ignored."""
+        server = WebhookServer(mock_daemon)
+
+        with TestClient(server.app) as client:
+            server.handlers = MagicMock()
+            server.handlers.handle_event = AsyncMock(return_value="task-x")
+
+            response = client.post(
+                "/webhooks/curator",
+                json={
+                    "event_type": "learning.promoted",
+                    "payload": {"entry_id": "e-1"},
+                    "timestamp": "2026-01-04T12:00:00Z",
+                },
+            )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "ignored"
+        server.handlers.handle_event.assert_not_called()
+        mock_daemon.task_queue.enqueue.assert_not_called()
+
+    def test_webhook_malformed_known_type_still_rejected(
+        self, mock_daemon: MagicMock
+    ) -> None:
+        """Handled type with missing timestamp stays rejected, not ignored."""
+        server = WebhookServer(mock_daemon)
+
+        with TestClient(server.app) as client:
+            response = client.post(
+                "/webhooks/curator",
+                json={
+                    "type": "learning.staged",
+                    "data": {"entry_id": "e-1", "content": {}},
+                },
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "rejected"
+        assert "validation errors" in data["error"]
 
     def test_webhook_endpoint_no_handlers(self, mock_daemon: MagicMock) -> None:
         """Test webhook endpoint when handlers not initialized."""

@@ -27,6 +27,7 @@ from knowledge_curator.webhooks.models import (
     DLQStatsResponse,
     HealthResponse,
     WebhookEvent,
+    WebhookEventType,
     WebhookResponse,
 )
 
@@ -172,6 +173,20 @@ class WebhookServer:
         try:
             # Parse request body
             body = await request.json()
+
+            if isinstance(body, dict):
+                raw_type = body.get("type", body.get("event_type"))
+                handled = sorted(t.value for t in WebhookEventType)
+                if isinstance(raw_type, str) and raw_type not in handled:
+                    logger.warning(
+                        f"Ignoring unhandled webhook event type '{raw_type}' "
+                        f"(curator handles: {handled})"
+                    )
+                    return WebhookResponse(
+                        status="ignored",
+                        error=f"Unhandled event type: {raw_type}",
+                    )
+
             event = WebhookEvent.model_validate(body)
 
             logger.info(
