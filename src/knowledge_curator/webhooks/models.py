@@ -98,7 +98,7 @@ class CurationRequestPayload(BaseModel):
 class WebhookResponse(BaseModel):
     """Standard webhook response."""
 
-    status: str = Field(description="accepted, rejected, or error")
+    status: str = Field(description="accepted, rejected, ignored, or error")
     task_id: str | None = Field(
         default=None,
         description="Created task ID if accepted",

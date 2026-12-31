@@ -276,6 +276,44 @@ class KnowledgeBridgeClient:
             logger.error(f"Unregister webhook error: {e}")
             return False
 
+    async def list_webhooks(self) -> list[dict[str, Any]] | None:
+        """List all webhook subscriptions (including inactive ones).
+
+        Returns:
+            List of subscription rows, or None on any failure.
+        """
+        client = await self._get_client()
+
+        try:
+            response = await client.post(
+                "/mcp/execute_tool",
+                json={"tool_name": "list_webhooks", "parameters": {}},
+            )
+            response.raise_for_status()
+            data: dict[str, Any] = response.json()
+
+            if data.get("status") != "success":
+                logger.error(f"List webhooks failed: {data.get('error')}")
+                return None
+
+            result = data.get("result")
+            if isinstance(result, dict):
+                result = result.get("webhooks")
+            if not isinstance(result, list):
+                logger.error("List webhooks returned unexpected result shape")
+                return None
+            if not all(isinstance(row, dict) for row in result):
+                logger.error("List webhooks returned non-dict rows")
+                return None
+            return result
+
+        except httpx.HTTPStatusError as e:
+            logger.error(f"List webhooks failed: {e.response.status_code}")
+            return None
+        except Exception as e:
+            logger.error(f"List webhooks error: {e}")
+            return None
+
     async def get_search_logs(
         self,
         hours: int = 168,  # 1 week
