@@ -18,6 +18,11 @@ MERGE = "merge"
 # A legacy decision whose inputs could not be recovered; applying it fails so
 # the review ends in the DLQ for manual repair instead of notifying the bridge.
 NEEDS_REPAIR = "needs_repair"
+# A promotion adopted from a pre-v3 database. Its store entry (if the old
+# code created one) carries no operation marker, so it is never created
+# automatically: it is matched against existing store content, and a miss
+# ends in the DLQ for manual repair instead of risking a duplicate.
+LEGACY_PROMOTE = "legacy_promote"
 OPERATION_MARKER_PREFIX = "curator-op:"
 
 
@@ -80,6 +85,28 @@ def promote_action(
         "metadata": metadata,
         "project_id": content.get("project_id"),
     }
+
+
+def legacy_promote_action(
+    entry_id: str,
+    content: dict[str, Any],
+    source: str | None,
+    source_id: str | None,
+) -> dict[str, Any]:
+    """A pre-v3 promotion: matched in the store, never created blindly."""
+    action = promote_action(entry_id, 1, content, source, source_id)
+    return {**action, "kind": LEGACY_PROMOTE}
+
+
+def content_fingerprint(content: dict[str, Any]) -> str:
+    """Stable digest of the content fields a store action is built from.
+
+    Usage counters (success_count, last_used, ...) are left out, so a
+    learning that was merely used again keeps its fingerprint.
+    """
+    parts = [build_document(content), content.get("type"), content.get("project_id")]
+    raw = json.dumps(parts, sort_keys=True, default=str).encode()
+    return hashlib.sha256(raw).hexdigest()
 
 
 def merge_action(

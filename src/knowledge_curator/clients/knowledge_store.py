@@ -434,6 +434,46 @@ class KnowledgeStoreClient:
                 return str(entry_data["id"])
         return None
 
+    async def find_entry_by_content(
+        self, problem_pattern: str, solution: str
+    ) -> str | None:
+        """Return the id of an entry with exactly this problem and solution.
+
+        Used for promotions made before operation markers existed: the
+        exact-title filter and a semantic search by title are both tried and
+        every hit is re-checked client-side. Errors propagate. None only
+        means no exact match was seen, never proof that none exists.
+
+        Args:
+            problem_pattern: Exact problem_pattern (the promoted title).
+            solution: Exact solution (the promoted description).
+
+        Returns:
+            Matching entry id, or None if no exact match was found.
+        """
+        listed = await self._execute_tool(
+            "list_entries",
+            {"filters": {"problem_pattern": problem_pattern}, "limit": 50, "offset": 0},
+        )
+        candidates: list[Any] = list(listed.get("entries", []))
+        searched = await self._execute_tool(
+            "search", {"query": problem_pattern, "limit": 10, "filters": {}}
+        )
+        candidates += [
+            item.get("entry")
+            for item in searched.get("results", [])
+            if isinstance(item, dict)
+        ]
+        for entry_data in candidates:
+            if (
+                isinstance(entry_data, dict)
+                and entry_data.get("problem_pattern") == problem_pattern
+                and entry_data.get("solution") == solution
+                and entry_data.get("id")
+            ):
+                return str(entry_data["id"])
+        return None
+
     async def get_stats(self) -> dict[str, Any]:
         """Get collection statistics.
 

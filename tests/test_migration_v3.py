@@ -96,6 +96,7 @@ def _context(repo: Repository) -> ReviewContext:
     store = AsyncMock()
     store.search_similar = AsyncMock(return_value=[])
     store.find_entry_by_source_session = AsyncMock(return_value=None)
+    store.find_entry_by_content = AsyncMock(return_value=None)
     store.contribute_pattern = AsyncMock(return_value="ks-9")
     bridge = AsyncMock()
     bridge.get_staged_entry = AsyncMock(
@@ -129,18 +130,23 @@ class TestLegacyFallbackNotifies:
         assert stored.review["decision"] == "promote"
         assert stored.review["model_used"] == "legacy"
         assert stored.action is not None
-        assert stored.action["kind"] == "promote"
+        assert stored.action["kind"] == "legacy_promote"
         # Withdrawn until the store action has run.
         assert stored.notify_task_id is None
         assert await repo.get_task("n-1") is None
 
         context = _context(repo)
+        store = context.knowledge_store_client
+        store.find_entry_by_content = AsyncMock(return_value="ks-legacy")
         await review_staged_entry(ReviewPayload(entry_id="e-1"), context, "r-1")
 
         context.llm_client.complete_json.assert_not_awaited()
         context.bridge_client.get_staged_entry.assert_not_awaited()
-        document = context.knowledge_store_client.contribute_pattern.await_args
-        assert "legacy pattern" in document.kwargs["document"]
+        store.contribute_pattern.assert_not_awaited()
+        assert store.find_entry_by_content.await_args.args[0] == "legacy pattern"
+        resumed = await repo.get_review_decision("e-1")
+        assert resumed is not None
+        assert resumed.store_ref == "ks-legacy"
         [notify] = await _notify_tasks(repo)
         assert notify.payload["decision"] == "promote"
         assert notify.payload["reason"] == "why"
@@ -186,6 +192,54 @@ class TestLegacyFallbackNotifies:
         assert task.error_message is not None
         assert task.error_message.startswith("needs repair:")
         assert await repo.get_review_decision("e-1") is None
+        # MEDIUM migrations.py:272: no conflicting notice may still run.
+        assert await _notify_tasks(repo) == []
+        parked = await repo.get_dlq_entries(task_type=TaskType.NOTIFY_DECISION)
+        assert sorted(d.original_task_id for d in parked) == ["n-1", "n-2"]
+        assert all(
+            d.error_message is not None and d.error_message.startswith("needs repair:")
+            for d in parked
+        )
+
+    @pytest.mark.asyncio
+    async def test_conflicting_dead_lettered_notice_is_relabelled(
+        self, repo: Repository
+    ) -> None:
+        await repo.enqueue_task(_task("r-1", TaskType.REVIEW_STAGED, REVIEW_PAYLOAD))
+        await repo.enqueue_task(_legacy_notify("n-1", "promote"))
+        dead = _legacy_notify("n-2", "reject", offset=2)
+        await repo.enqueue_task(dead)
+        await repo.move_to_dlq(dead, "bridge down")
+
+        await _upgrade_from_v1(repo)
+
+        parked = await repo.get_dlq_entries(task_type=TaskType.NOTIFY_DECISION)
+        assert len(parked) == 2
+        assert all(
+            d.error_message is not None and "conflicting" in d.error_message
+            for d in parked
+        )
+        assert await _notify_tasks(repo) == []
+
+    @pytest.mark.asyncio
+    async def test_unmatched_legacy_promote_is_never_created(
+        self, repo: Repository
+    ) -> None:
+        await repo.enqueue_task(
+            _task("r-1", TaskType.REVIEW_STAGED, REVIEW_PAYLOAD, TaskStatus.PROCESSING)
+        )
+        await repo.enqueue_task(_legacy_notify("n-1", "promote"))
+        await _upgrade_from_v1(repo)
+
+        context = _context(repo)
+        with pytest.raises(ValueError, match="needs repair"):
+            await review_staged_entry(ReviewPayload(entry_id="e-1"), context, "r-1")
+
+        context.knowledge_store_client.contribute_pattern.assert_not_awaited()
+        stored = await repo.get_review_decision("e-1")
+        assert stored is not None
+        assert stored.applied is False
+        assert await _notify_tasks(repo) == []
 
     @pytest.mark.asyncio
     async def test_finished_review_is_left_alone(self, repo: Repository) -> None:
@@ -293,7 +347,7 @@ class TestV2Rebuild:
             assert unapplied is not None
             assert unapplied.revision == 1
             assert unapplied.action is not None
-            assert unapplied.action["kind"] == "promote"
+            assert unapplied.action["kind"] == "legacy_promote"
             assert unapplied.notify_task_id is None
             assert unapplied.notify_payload["delivery_key"] == "v2-key-1"
             assert await repo.get_task("n-1") is None

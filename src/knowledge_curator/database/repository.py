@@ -69,6 +69,18 @@ REVIEW_DECISIONS_NOTIFY_INDEX = (
     "ON review_decisions(notify_task_id)"
 )
 
+# Every review task that resolved through a decision. Two reviews of one
+# entry revision (e.g. webhooks with and without content.id, so different
+# claim keys) share the decision; both wait for, and complete with, its
+# single notification.
+REVIEW_DECISION_TASKS_DDL = """
+CREATE TABLE IF NOT EXISTS review_decision_tasks (
+    decision_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    PRIMARY KEY (decision_id, task_id)
+);
+"""
+
 SCHEMA_SQL = """
 -- Schema version tracking
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -154,7 +166,12 @@ CREATE INDEX IF NOT EXISTS idx_decision_entry ON decision_log(entry_id);
 CREATE INDEX IF NOT EXISTS idx_decision_task ON decision_log(task_id);
 CREATE INDEX IF NOT EXISTS idx_cost_date ON cost_log(date);
 """
-SCHEMA_SQL += REVIEW_DECISIONS_DDL + REVIEW_DECISIONS_NOTIFY_INDEX + ";\n"
+SCHEMA_SQL += (
+    REVIEW_DECISIONS_DDL
+    + REVIEW_DECISIONS_NOTIFY_INDEX
+    + ";\n"
+    + REVIEW_DECISION_TASKS_DDL
+)
 
 # Columns added after the first release: (table, column, DDL).
 COLUMN_MIGRATIONS = (
@@ -654,13 +671,16 @@ class Repository:
             local_takeover: The caller holds this host's process lock, which
                 proves any lease recorded for the same host is dead; such a
                 lease is taken over without waiting for its (wall-clock)
-                expiry, so a backward clock step cannot stall a restart.
+                expiry, so a backward clock step cannot stall a restart. A
+                lease with an empty host (migrated from v2, which recorded
+                none) counts as local: the first restart after the upgrade
+                never waits behind the dead pre-upgrade owner.
 
         Returns:
             The new lease generation, or None if another worker holds it.
         """
-        now = time.time()
         async with self._write() as conn:
+            now = time.time()
             cursor = await conn.execute(
                 "INSERT INTO worker_lease (name, owner, expires_at, generation, host) "
                 "VALUES (?, ?, ?, 1, ?) "
@@ -669,7 +689,7 @@ class Repository:
                 "generation = worker_lease.generation + 1 "
                 "WHERE worker_lease.owner = excluded.owner "
                 "OR worker_lease.expires_at < ? "
-                "OR (? AND worker_lease.host = excluded.host) "
+                "OR (? AND worker_lease.host IN (excluded.host, '')) "
                 "RETURNING generation",
                 (WORKER_LEASE, owner, now + ttl, host, now, local_takeover),
             )
@@ -677,9 +697,14 @@ class Repository:
         return int(rows[0]["generation"]) if rows else None
 
     async def renew_worker_lease(self, fence: Fence, ttl: float) -> bool:
-        """Extend a live lease; False if it expired or another worker has it."""
-        now = time.time()
+        """Extend a live lease; False if it expired or another worker has it.
+
+        The clock is read after BEGIN IMMEDIATE (and the connection lock)
+        were obtained, so a lease that expired while this call waited for
+        them is rejected instead of revived.
+        """
         async with self._write() as conn:
+            now = time.time()
             cursor = await conn.execute(
                 "UPDATE worker_lease SET expires_at = ? WHERE name = ? AND owner = ? "
                 "AND generation = ? AND expires_at >= ? RETURNING owner",
@@ -723,6 +748,39 @@ class Repository:
                 "no longer holds the queue lease"
             )
 
+    async def check_fence(self, fence: Fence | None) -> None:
+        """Raise LeaseLostError unless fence is the current live lease.
+
+        A read-only gate before starting an external side effect, so a
+        fenced-out worker does not begin new store writes. It narrows, but
+        cannot close, the window: the lease can still be lost while the
+        external call is in flight. Every state write after such a call is
+        itself fenced, so a stale generation writes nothing.
+        """
+        async with self._read() as conn:
+            await self._check_fence(conn, fence)
+
+    async def supersede_review_task(
+        self, task_id: str, message: str, fence: Fence | None = None
+    ) -> None:
+        """End a running review as superseded (failed, not retried, no DLQ).
+
+        Raises:
+            LeaseLostError: fence is given and is not the current live lease.
+        """
+        async with self._write() as conn:
+            await self._check_fence(conn, fence)
+            await conn.execute(
+                "UPDATE task_queue SET status = ?, completed_at = ?, error_message = ? "
+                "WHERE id = ? AND status IN ('pending', 'processing')",
+                (
+                    TaskStatus.FAILED.value,
+                    datetime.now(UTC).isoformat(),
+                    message,
+                    task_id,
+                ),
+            )
+
     async def claim_next_task(self, fence: Fence) -> QueuedTask | None:
         """Atomically pick the next pending task and mark it processing.
 
@@ -753,7 +811,9 @@ class Repository:
         """Mark a processing task completed (fenced by the lease).
 
         A review awaiting delivery is left alone; completing a notify task
-        also completes the review waiting on it, in the same transaction.
+        also completes every review waiting on it (the decision's current
+        task and every task linked in review_decision_tasks), in the same
+        transaction.
         """
         now = datetime.now(UTC).isoformat()
         async with self._write() as conn:
@@ -765,12 +825,17 @@ class Repository:
             )
             await conn.execute(
                 "UPDATE task_queue SET status = ?, completed_at = ? "
-                "WHERE status = ? AND id IN "
-                "(SELECT task_id FROM review_decisions WHERE notify_task_id = ?)",
+                "WHERE status = ? AND ("
+                "id IN (SELECT task_id FROM review_decisions "
+                "WHERE notify_task_id = ?) "
+                "OR id IN (SELECT l.task_id FROM review_decision_tasks l "
+                "JOIN review_decisions d ON d.decision_id = l.decision_id "
+                "WHERE d.notify_task_id = ?))",
                 (
                     TaskStatus.COMPLETED.value,
                     now,
                     TaskStatus.AWAITING_DELIVERY.value,
+                    task_id,
                     task_id,
                 ),
             )
@@ -1377,6 +1442,7 @@ class Repository:
             if existing is not None:
                 return existing
             await self.insert_decision_row(conn, stored, None)
+            await self._link_task(conn, stored.decision_id, task_id)
             await self._insert_decision_log(
                 conn,
                 (
@@ -1404,8 +1470,11 @@ class Repository:
         One transaction: sets applied_at (and the store reference), creates
         the notify_decision task unless one exists, points the decision at
         the current review task and moves that task to awaiting_delivery
-        until its notification completes. Call only after the action
-        succeeded (or when the decision has none).
+        until its notification completes. The previous and the current
+        review task are both linked to the decision, so a second review of
+        the same entry revision never strands the first: notify completion
+        completes every linked review. Call only after the action succeeded
+        (or when the decision has none).
 
         Raises:
             LeaseLostError: fence is given and is not the current live lease.
@@ -1426,6 +1495,8 @@ class Repository:
                 )
                 await self._insert_task(conn, notify)
                 notify_id = notify.id
+            await self._link_task(conn, decision_id, stored.task_id)
+            await self._link_task(conn, decision_id, task_id)
             await conn.execute(
                 "UPDATE review_decisions SET "
                 "applied_at = COALESCE(applied_at, ?), "
@@ -1447,6 +1518,16 @@ class Repository:
                 )
             final = await self._fetch_decision_by_id(conn, decision_id)
         return final if final is not None else stored
+
+    @staticmethod
+    async def _link_task(
+        conn: aiosqlite.Connection, decision_id: str, task_id: str
+    ) -> None:
+        await conn.execute(
+            "INSERT OR IGNORE INTO review_decision_tasks (decision_id, task_id) "
+            "VALUES (?, ?)",
+            (decision_id, task_id),
+        )
 
     @staticmethod
     async def _is_completed(conn: aiosqlite.Connection, task_id: str) -> bool:

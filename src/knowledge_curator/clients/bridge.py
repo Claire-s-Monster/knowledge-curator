@@ -40,10 +40,17 @@ class StagedEntry(BaseModel):
     status: str = "pending"
     created_at: str | None = None
     curator_notes: str | None = None
+    # Staging revision, when the bridge exposes one (None: not reported).
+    revision: int | None = None
 
 
 class CurationDecision(BaseModel):
-    """Decision made by curator for a staged entry."""
+    """Decision made by curator for a staged entry.
+
+    The revision is deliberately not a body field: the bridge's acceptance
+    of extra fields is unconfirmed, so it travels only in the per-revision
+    Idempotency-Key (see tasks.notify.notify_payload).
+    """
 
     entry_id: str
     decision: Literal["promote", "reject", "merge", "flag_human"]

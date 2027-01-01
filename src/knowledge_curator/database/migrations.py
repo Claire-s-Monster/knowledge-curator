@@ -23,9 +23,9 @@ from loguru import logger
 
 from knowledge_curator.core.models import TaskStatus, TaskType
 from knowledge_curator.core.store_actions import (
+    legacy_promote_action,
     merge_action,
     needs_repair_action,
-    promote_action,
 )
 from knowledge_curator.database.repository import (
     REVIEW_DECISIONS_DDL,
@@ -111,16 +111,21 @@ def legacy_action(
     merge_with: str | None,
     review_payload: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """Rebuild a legacy decision's action inputs from its review payload."""
+    """Rebuild a legacy decision's action inputs from its review payload.
+
+    A legacy promote becomes a legacy_promote action: the old code may
+    already have created the store entry without an operation marker, so it
+    is matched by content and never created automatically (see
+    core.store_actions.LEGACY_PROMOTE).
+    """
     decision = review.get("decision")
     if decision == "promote":
         content = review_payload.get("content") if review_payload else None
         if not isinstance(content, dict) or not content:
             return needs_repair_action(entry_id, "promote has no content snapshot")
         try:
-            return promote_action(
+            return legacy_promote_action(
                 entry_id,
-                1,
                 content,
                 _str_or_none(review_payload.get("source")) if review_payload else None,
                 _str_or_none(review_payload.get("session_id"))
@@ -270,14 +275,42 @@ async def _reconcile_legacy_notifies(
             continue
         decisions = sorted({str(n.payload.get("decision")) for n in notifies})
         if len(decisions) > 1:
-            await _flag_for_repair(
-                conn,
-                review,
+            message = (
                 f"{REPAIR_PREFIX} conflicting legacy decisions {decisions} "
-                f"for entry {entry_id}",
+                f"for entry {entry_id}"
             )
+            await _flag_for_repair(conn, review, message)
+            await _park_notifies(conn, notifies, message)
             continue
         await _adopt(conn, entry_id, review, notifies)
+
+
+async def _park_notifies(
+    conn: aiosqlite.Connection, notifies: list[LegacyNotify], message: str
+) -> None:
+    """Move every undelivered notice of a repair-flagged review to the DLQ.
+
+    None of them may decide the entry until an operator resolves the
+    conflict; only an explicit DLQ retry releases one. Already delivered
+    notices cannot be withdrawn and are left as they are.
+    """
+    for notify in notifies:
+        if notify.in_dlq:
+            await conn.execute(
+                "UPDATE dead_letter_queue SET error_message = ? "
+                "WHERE original_task_id = ?",
+                (message, notify.task_id),
+            )
+            continue
+        if notify.status == TaskStatus.COMPLETED.value:
+            continue
+        await conn.execute(
+            "INSERT INTO dead_letter_queue "
+            "(id, original_task_id, task_type, payload, error_message) "
+            "SELECT ?, id, task_type, payload, ? FROM task_queue WHERE id = ?",
+            (str(uuid.uuid4()), message, notify.task_id),
+        )
+        await conn.execute("DELETE FROM task_queue WHERE id = ?", (notify.task_id,))
 
 
 async def _flag_for_repair(

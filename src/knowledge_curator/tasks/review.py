@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from pydantic import BaseModel, Field
 
@@ -25,8 +25,10 @@ from knowledge_curator.clients import (
 from knowledge_curator.config import Settings
 from knowledge_curator.core.models import DecisionType, ReviewDecision
 from knowledge_curator.core.store_actions import (
+    LEGACY_PROMOTE,
     MERGE,
     PROMOTE,
+    content_fingerprint,
     merge_action,
     operation_marker,
     promote_action,
@@ -53,6 +55,13 @@ class ReviewPayload(BaseModel):
     revision: int = Field(
         default=1, ge=1, description="Staging revision the review decides"
     )
+    content: dict[str, Any] | None = Field(
+        default=None, description="Content snapshot the webhook staged"
+    )
+
+
+class ReviewSupersededError(ValueError):
+    """The staged entry moved to another revision; this review must not act."""
 
 
 class LLMReviewResponse(BaseModel):
@@ -120,6 +129,11 @@ async def review_staged_entry(
     entry = await context.bridge_client.get_staged_entry(entry_id)
     if entry is None:
         raise ValueError(f"Entry not found: {entry_id}")
+    # The fetch is by entry id, so a delayed task can see a later revision:
+    # it must never decide (or promote) content it was not queued for.
+    superseded = _superseded_reason(entry, payload)
+    if superseded is not None:
+        await _abort_superseded(superseded, context, task_id, fence)
 
     # Step 2: Search for similar entries in UCKN
     similar_entries = await _search_similar(entry, context)
@@ -163,6 +177,44 @@ async def review_staged_entry(
     return decision
 
 
+def _superseded_reason(entry: StagedEntry, payload: ReviewPayload) -> str | None:
+    """Why the fetched entry is not the revision this review was queued for.
+
+    The bridge's revision is compared when it exposes one; otherwise the
+    content fields a store action is built from are compared with the
+    webhook's snapshot. With neither, the entry cannot be checked (None).
+    """
+    if entry.revision is not None:
+        if entry.revision != payload.revision:
+            return (
+                f"bridge holds revision {entry.revision}, "
+                f"review was queued for revision {payload.revision}"
+            )
+        return None
+    if payload.content is None:
+        return None
+    if content_fingerprint(entry.content) != content_fingerprint(payload.content):
+        return (
+            f"content changed since revision {payload.revision} was staged "
+            "(entry reopened or re-staged)"
+        )
+    return None
+
+
+async def _abort_superseded(
+    reason: str,
+    context: ReviewContext,
+    task_id: str | None,
+    fence: Fence | None,
+) -> NoReturn:
+    """End the review with no decision, no store action and no notify."""
+    message = f"superseded: {reason}"
+    if context.repository is not None and task_id is not None:
+        await context.repository.supersede_review_task(task_id, message, fence)
+    logger.warning(f"Review task {task_id} {message}")
+    raise ReviewSupersededError(message)
+
+
 async def _stored_decision(
     entry_id: str, revision: int, context: ReviewContext, task_id: str | None
 ) -> StoredDecision | None:
@@ -182,12 +234,21 @@ async def _resume_review(
     Never re-runs the LLM and never re-fetches the staged entry: the action
     is applied from the inputs frozen with the decision. finalize (applied_at
     plus the notify task) commits only after the action succeeded.
+
+    Fencing (multi-host): the lease is checked before the store action
+    starts, and finalize (the next state write after the external call)
+    re-checks the generation and writes nothing if it is stale. A worker
+    fenced out while a call is in flight can still complete that one
+    external side effect; it is bounded by the operation marker (a promote
+    is looked up before any create, so the new owner's retry finds it) and,
+    for the bridge, by the per-revision Idempotency-Key.
     """
     decision = ReviewDecision.model_validate(stored.review)
     if context.repository is None:
         raise RuntimeError("resuming a persisted decision needs a repository")
     store_ref = stored.store_ref
     if not stored.applied:
+        await context.repository.check_fence(fence)
         store_ref = await _apply_action(stored.action, context)
     await context.repository.finalize_review_decision(
         stored.decision_id, task_id, store_ref, fence
@@ -237,6 +298,8 @@ async def _apply_action(
     kind = action.get("kind")
     if kind == PROMOTE:
         return await _promote_to_knowledge_store(action, context)
+    if kind == LEGACY_PROMOTE:
+        return await _match_legacy_promotion(action, context)
     if kind == MERGE:
         return await _merge_with_existing(action, context)
     raise ValueError(
@@ -522,6 +585,39 @@ async def _promote_to_knowledge_store(
         raise RuntimeError(f"Knowledge store did not accept promotion of {entry_id}")
     logger.info(f"Promoted entry {entry_id} to knowledge-store as {pattern_id}")
     return pattern_id
+
+
+async def _match_legacy_promotion(
+    action: dict[str, Any], context: ReviewContext
+) -> str:
+    """Resolve a pre-v3 promotion to the store entry it created; never create.
+
+    The old code tagged no operation marker, so a crash after its store
+    write left an entry indistinguishable from "not promoted yet" by
+    marker. The entry is matched by its exact title and description; any
+    miss is ambiguous and raises for manual repair (the review ends in the
+    DLQ), so a duplicate is never created.
+
+    Raises:
+        ValueError: No exact match was found (needs repair).
+    """
+    entry_id = action["entry_id"]
+    store = context.knowledge_store_client
+    existing = await store.find_entry_by_source_session(
+        operation_marker(action["operation_id"])
+    )
+    if not existing:
+        metadata = action["metadata"]
+        existing = await store.find_entry_by_content(
+            str(metadata.get("title", "")), str(metadata.get("description", ""))
+        )
+    if not existing:
+        raise ValueError(
+            f"needs repair: legacy promotion of {entry_id} may already be in "
+            "the store without an operation marker; verify and promote manually"
+        )
+    logger.info(f"Legacy promotion of {entry_id} matched store entry {existing}")
+    return existing
 
 
 async def _merge_with_existing(action: dict[str, Any], context: ReviewContext) -> str:
