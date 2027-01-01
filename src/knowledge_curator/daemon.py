@@ -36,6 +36,7 @@ from knowledge_curator.tasks import (
     ReviewContext,
     ReviewPayload,
     deduplicate,
+    deliver_decision,
     detect_obsolescence,
     identify_gaps,
     process_feedback,
@@ -179,6 +180,13 @@ class CuratorDaemon:
 
         self.task_queue.register_handler(TaskType.REVIEW_STAGED, handle_review)
         logger.info("Registered handler: review_staged_entry")
+
+        async def handle_notify(task: QueuedTask) -> None:
+            """Handle notify_decision task (retryable bridge delivery)."""
+            await deliver_decision(task.payload, self.bridge_client)
+
+        self.task_queue.register_handler(TaskType.NOTIFY_DECISION, handle_notify)
+        logger.info("Registered handler: notify_decision")
 
         # Phase 5: Register process_feedback handler
         feedback_context = FeedbackContext(

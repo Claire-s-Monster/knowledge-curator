@@ -11,6 +11,7 @@ Implements FR-2.1 from PRD: review_staged_entry task that:
 from __future__ import annotations
 
 import logging
+import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -23,7 +24,13 @@ from knowledge_curator.clients import (
     StagedEntry,
 )
 from knowledge_curator.config import Settings
-from knowledge_curator.core.models import DecisionType, ReviewDecision
+from knowledge_curator.core.models import (
+    DecisionType,
+    QueuedTask,
+    ReviewDecision,
+    TaskPriority,
+    TaskType,
+)
 from knowledge_curator.llm.client import CuratorLLMClient, LLMUsage
 from knowledge_curator.llm.prompts import REVIEW_SYSTEM_PROMPT, format_review_prompt
 
@@ -366,9 +373,30 @@ async def _notify_decision(
         similar_entries=decision.similar_entries,
     )
 
-    success = await context.bridge_client.notify_decision(curation_decision)
-    if not success:
-        logger.warning(f"Failed to notify bridge of decision for {entry_id}")
+    try:
+        success = await context.bridge_client.notify_decision(curation_decision)
+    except Exception as e:
+        logger.warning(f"Notify decision for {entry_id} raised: {e}")
+        success = False
+    if success:
+        return
+
+    # Never report the review complete while the bridge entry stays pending:
+    # persist the decision as a retryable notify task (no LLM re-run), or
+    # fail the review when there is nowhere to persist it.
+    if context.repository is None:
+        raise RuntimeError(f"Failed to notify bridge of decision for {entry_id}")
+    await context.repository.enqueue_task(
+        QueuedTask(
+            id=str(uuid.uuid4()),
+            task_type=TaskType.NOTIFY_DECISION,
+            priority=TaskPriority.HIGH,
+            payload=curation_decision.model_dump(),
+        )
+    )
+    logger.warning(
+        f"Failed to notify bridge of decision for {entry_id}; queued for retry"
+    )
 
 
 async def _log_decision(

@@ -38,6 +38,7 @@ class TaskType(StrEnum):
     DETECT_OBSOLESCENCE = "detect_obsolescence"
     IDENTIFY_GAPS = "identify_gaps"
     MANUAL_REVIEW = "manual_review"
+    NOTIFY_DECISION = "notify_decision"  # Retryable bridge decision delivery
 
 
 class QueuedTask(BaseModel):

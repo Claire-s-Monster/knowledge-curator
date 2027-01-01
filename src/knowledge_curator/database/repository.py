@@ -5,10 +5,21 @@ Provides persistent storage for:
 - Dead letter queue (failed tasks)
 - Decision log (audit trail)
 - Cost tracking
+
+Concurrency discipline: every operation on the shared connection holds one
+asyncio lock. Writes run as a single BEGIN IMMEDIATE transaction that commits
+or rolls back before the lock is released, so no coroutine ever observes or
+commits another coroutine's partial work (including on cancellation).
 """
 
 import asyncio
+import contextlib
 import json
+import sqlite3
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -83,11 +94,13 @@ CREATE TABLE IF NOT EXISTS cost_log (
     UNIQUE(date, model)
 );
 
--- Dedupe keys for staged-learning reviews
+-- Permanent enqueue-once claims (staged-learning reviews, reject notices).
+-- entry_id is the canonical staged entry that made the claim.
 CREATE TABLE IF NOT EXISTS review_dedupe (
     dedupe_key TEXT PRIMARY KEY,
     task_id TEXT NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    entry_id TEXT
 );
 
 -- Indexes for efficient queries
@@ -99,21 +112,35 @@ CREATE INDEX IF NOT EXISTS idx_decision_task ON decision_log(task_id);
 CREATE INDEX IF NOT EXISTS idx_cost_date ON cost_log(date);
 """
 
+# Columns added after the first release: (table, column, DDL).
+COLUMN_MIGRATIONS = (
+    ("task_queue", "dedupe_key", "ALTER TABLE task_queue ADD COLUMN dedupe_key TEXT"),
+    ("review_dedupe", "entry_id", "ALTER TABLE review_dedupe ADD COLUMN entry_id TEXT"),
+)
 
-# Created after the dedupe_key column migration. A task inserted with a
-# dedupe_key claims it in the same statement: a key conflict aborts only that
-# statement, so no transaction-level rollback is ever needed.
-CLAIM_TRIGGER_SQL = """
-CREATE TRIGGER IF NOT EXISTS trg_task_claims_review_dedupe
-AFTER INSERT ON task_queue
-WHEN NEW.dedupe_key IS NOT NULL
-BEGIN
-    INSERT INTO review_dedupe (dedupe_key, task_id)
-    VALUES (NEW.dedupe_key, NEW.id);
-END;
-"""
+# Claims are now written explicitly inside the claiming transaction.
+DROP_LEGACY_TRIGGER_SQL = "DROP TRIGGER IF EXISTS trg_task_claims_review_dedupe"
 
 DEFAULT_REVIEW_SOURCE = "session-intelligence"
+SUPERSEDED_PREFIX = "superseded: duplicate review of task"
+
+
+@dataclass(frozen=True)
+class Claim:
+    """An enqueue-once claim: the task holding the key and its entry."""
+
+    task_id: str
+    entry_id: str | None
+
+
+class ClaimConflictError(Exception):
+    """A DLQ retry would duplicate a job whose key another task holds."""
+
+    def __init__(self, dedupe_key: str, task_id: str) -> None:
+        """Record the conflicting key and the task holding it."""
+        super().__init__(f"key {dedupe_key} is already held by task {task_id}")
+        self.dedupe_key = dedupe_key
+        self.task_id = task_id
 
 
 def build_review_key(source: object, content: dict[str, Any], entry_id: object) -> str:
@@ -136,22 +163,63 @@ def build_review_key(source: object, content: dict[str, Any], entry_id: object) 
     return json.dumps([src, "entry", entry])
 
 
-def review_key_from_payload(raw_payload: object) -> str | None:
-    """Build the review key from a stored task payload (JSON text or dict)."""
+def reject_notice_key(entry_id: str) -> str:
+    """Key for the one-time duplicate rejection notice of a staged entry."""
+    return json.dumps(["reject", entry_id.strip()])
+
+
+def duplicate_reject_payload(
+    entry_id: str, original_entry_id: str, content_id: object
+) -> dict[str, Any]:
+    """Build the notify_decision payload rejecting a re-staged duplicate."""
+    return {
+        "entry_id": entry_id,
+        "decision": "reject",
+        "reason": (
+            f"duplicate of staged entry {original_entry_id} (learning {content_id})"
+        ),
+        "confidence": 1.0,
+    }
+
+
+def _parse_payload(raw_payload: object) -> dict[str, Any] | None:
+    """Return a stored task payload (JSON text or dict) as a dict."""
     payload = raw_payload
     if isinstance(raw_payload, str):
         try:
             payload = json.loads(raw_payload)
         except ValueError:
             return None
-    if not isinstance(payload, dict):
+    return payload if isinstance(payload, dict) else None
+
+
+def review_key_from_payload(raw_payload: object) -> str | None:
+    """Build the review key from a stored payload (None if unidentifiable)."""
+    payload = _parse_payload(raw_payload)
+    if payload is None:
         return None
     content = payload.get("content")
-    return build_review_key(
+    key = build_review_key(
         payload.get("source"),
         content if isinstance(content, dict) else {},
         payload.get("entry_id"),
     )
+    # No learning id and no entry id: nothing identifies the learning.
+    return None if key.endswith('"entry", ""]') else key
+
+
+def payload_entry_id(raw_payload: object) -> str | None:
+    """Return the stripped staged entry_id of a stored payload, if any."""
+    payload = _parse_payload(raw_payload)
+    raw = payload.get("entry_id") if payload is not None else None
+    entry = str(raw).strip() if raw is not None else ""
+    return entry or None
+
+
+def _content_id(raw_payload: object) -> object:
+    payload = _parse_payload(raw_payload) or {}
+    content = payload.get("content")
+    return content.get("id") if isinstance(content, dict) else None
 
 
 class Repository:
@@ -165,7 +233,7 @@ class Repository:
         """
         self.db_path = db_path
         self._connection: aiosqlite.Connection | None = None
-        self._review_lock = asyncio.Lock()
+        self._lock = asyncio.Lock()
 
     async def connect(self) -> None:
         """Open database connection and initialize schema."""
@@ -179,64 +247,206 @@ class Repository:
             await self._connection.close()
             self._connection = None
 
-    async def _init_schema(self) -> None:
-        """Initialize database schema if needed."""
-        if not self._connection:
-            raise RuntimeError("Database not connected")
-
-        await self._connection.executescript(SCHEMA_SQL)
-
-        # Check/set schema version
-        cursor = await self._connection.execute(
-            "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1"
-        )
-        row = await cursor.fetchone()
-
-        if row is None:
-            await self._connection.execute(
-                "INSERT INTO schema_version (version) VALUES (?)",
-                (SCHEMA_VERSION,),
-            )
-
-        cursor = await self._connection.execute("PRAGMA table_info(task_queue)")
-        columns = {col["name"] for col in await cursor.fetchall()}
-        if "dedupe_key" not in columns:
-            await self._connection.execute(
-                "ALTER TABLE task_queue ADD COLUMN dedupe_key TEXT"
-            )
-        await self._connection.execute(CLAIM_TRIGGER_SQL)
-
-        await self._backfill_review_dedupe()
-        await self._connection.commit()
-
-    async def _backfill_review_dedupe(self) -> None:
-        """Claim dedupe keys for pending review tasks (idempotent upgrade step).
-
-        Only 'pending' rows are claimed: rows stranded in 'processing' by a
-        restart are never picked up again, so they must not block redeliveries.
-        """
-        cursor = await self.conn.execute(
-            "SELECT id, payload FROM task_queue "
-            "WHERE task_type = ? AND status = 'pending' "
-            "ORDER BY created_at ASC",
-            (TaskType.REVIEW_STAGED.value,),
-        )
-        for row in await cursor.fetchall():
-            key = review_key_from_payload(row["payload"])
-            if key is None:
-                continue
-            await self.conn.execute(
-                "INSERT OR IGNORE INTO review_dedupe (dedupe_key, task_id) "
-                "VALUES (?, ?)",
-                (key, row["id"]),
-            )
-
     @property
     def conn(self) -> aiosqlite.Connection:
         """Get active database connection."""
         if not self._connection:
             raise RuntimeError("Database not connected")
         return self._connection
+
+    @asynccontextmanager
+    async def _read(self) -> AsyncIterator[aiosqlite.Connection]:
+        """Serialize a read with all other operations on the connection."""
+        async with self._lock:
+            yield self.conn
+
+    @asynccontextmanager
+    async def _write(self) -> AsyncIterator[aiosqlite.Connection]:
+        """Run the body as one isolated BEGIN IMMEDIATE transaction.
+
+        Commit or rollback completes before the lock is released. aiosqlite
+        runs operations in submission order, so even a cancelled commit or
+        rollback finishes before any later statement on the connection.
+        """
+        async with self._lock:
+            conn = self.conn
+            try:
+                await conn.execute("BEGIN IMMEDIATE")
+                yield conn
+                await conn.commit()
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    await conn.rollback()
+                raise
+
+    # -------------------------------------------------------------------------
+    # Schema and migrations
+    # -------------------------------------------------------------------------
+
+    async def _init_schema(self) -> None:
+        """Create the schema, then migrate and reconcile in one write txn.
+
+        BEGIN IMMEDIATE serializes the column checks and ALTERs across
+        connections; a concurrent "duplicate column" is tolerated too.
+        """
+        await self.conn.executescript(SCHEMA_SQL)
+        async with self._write() as conn:
+            cursor = await conn.execute(
+                "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1"
+            )
+            if await cursor.fetchone() is None:
+                await conn.execute(
+                    "INSERT INTO schema_version (version) VALUES (?)",
+                    (SCHEMA_VERSION,),
+                )
+            for table, column, ddl in COLUMN_MIGRATIONS:
+                await self._add_column(conn, table, column, ddl)
+            await conn.execute(DROP_LEGACY_TRIGGER_SQL)
+            await self._backfill_claim_entry_ids(conn)
+            await self._reconcile_reviews(conn)
+
+    @staticmethod
+    async def _add_column(
+        conn: aiosqlite.Connection, table: str, column: str, ddl: str
+    ) -> None:
+        cursor = await conn.execute(
+            "SELECT 1 FROM pragma_table_info(?) WHERE name = ?", (table, column)
+        )
+        if await cursor.fetchone() is not None:
+            return
+        try:
+            await conn.execute(ddl)
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e).lower():
+                raise
+
+    @staticmethod
+    async def _backfill_claim_entry_ids(conn: aiosqlite.Connection) -> None:
+        """Record the canonical entry_id on claims made before the column."""
+        cursor = await conn.execute(
+            "SELECT c.dedupe_key, COALESCE(t.payload, d.payload) AS payload "
+            "FROM review_dedupe c "
+            "LEFT JOIN task_queue t ON t.id = c.task_id "
+            "LEFT JOIN dead_letter_queue d ON d.original_task_id = c.task_id "
+            "WHERE c.entry_id IS NULL"
+        )
+        for row in await cursor.fetchall():
+            entry_id = payload_entry_id(row["payload"])
+            if entry_id is not None:
+                await conn.execute(
+                    "UPDATE review_dedupe SET entry_id = ? WHERE dedupe_key = ?",
+                    (entry_id, row["dedupe_key"]),
+                )
+
+    async def _reconcile_reviews(self, conn: aiosqlite.Connection) -> None:
+        """Leave at most one runnable review per key (idempotent upgrade step).
+
+        Live reviews are visited oldest first: an unclaimed key is claimed by
+        its oldest review, and every other live review of a claimed key is
+        marked failed as superseded. A superseded review of a different entry
+        gets a one-time reject notice so the bridge entry does not stay
+        pending. 'processing' rows count as live because they are recovered on
+        worker startup.
+        """
+        cursor = await conn.execute(
+            "SELECT id, payload FROM task_queue "
+            "WHERE task_type = ? AND status IN ('pending', 'processing') "
+            "ORDER BY created_at ASC, rowid ASC",
+            (TaskType.REVIEW_STAGED.value,),
+        )
+        for row in await cursor.fetchall():
+            key = review_key_from_payload(row["payload"])
+            if key is None:
+                continue
+            claim = await self._get_claim(conn, key)
+            if claim is None:
+                await self._insert_claim(
+                    conn, key, row["id"], payload_entry_id(row["payload"])
+                )
+            elif claim.task_id != row["id"]:
+                await self._supersede_review(conn, row, claim)
+
+    async def _supersede_review(
+        self, conn: aiosqlite.Connection, row: aiosqlite.Row, claim: Claim
+    ) -> None:
+        await conn.execute(
+            "UPDATE task_queue SET status = ?, completed_at = ?, error_message = ? "
+            "WHERE id = ?",
+            (
+                TaskStatus.FAILED.value,
+                datetime.now(UTC).isoformat(),
+                f"{SUPERSEDED_PREFIX} {claim.task_id}",
+                row["id"],
+            ),
+        )
+        entry_id = payload_entry_id(row["payload"])
+        if entry_id is None or claim.entry_id in (None, entry_id):
+            return
+        notice = QueuedTask(
+            id=str(uuid.uuid4()),
+            task_type=TaskType.NOTIFY_DECISION,
+            priority=TaskPriority.HIGH,
+            payload=duplicate_reject_payload(
+                entry_id, str(claim.entry_id), _content_id(row["payload"])
+            ),
+        )
+        await self._enqueue_claimed(conn, reject_notice_key(entry_id), notice)
+
+    # -------------------------------------------------------------------------
+    # Claim helpers (call inside _write)
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    async def _get_claim(conn: aiosqlite.Connection, key: str) -> Claim | None:
+        cursor = await conn.execute(
+            "SELECT task_id, entry_id FROM review_dedupe WHERE dedupe_key = ?",
+            (key,),
+        )
+        row = await cursor.fetchone()
+        return Claim(row["task_id"], row["entry_id"]) if row else None
+
+    @staticmethod
+    async def _insert_claim(
+        conn: aiosqlite.Connection, key: str, task_id: str, entry_id: str | None
+    ) -> None:
+        await conn.execute(
+            "INSERT INTO review_dedupe (dedupe_key, task_id, entry_id) "
+            "VALUES (?, ?, ?)",
+            (key, task_id, entry_id),
+        )
+
+    @staticmethod
+    async def _insert_task(
+        conn: aiosqlite.Connection, task: QueuedTask, dedupe_key: str | None = None
+    ) -> None:
+        await conn.execute(
+            """
+            INSERT INTO task_queue
+                (id, task_type, priority, payload, status, created_at,
+                 retry_count, dedupe_key)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                task.id,
+                task.task_type.value,
+                task.priority.value,
+                json.dumps(task.payload),
+                task.status.value,
+                task.created_at.isoformat(),
+                task.retry_count,
+                dedupe_key,
+            ),
+        )
+
+    async def _enqueue_claimed(
+        self, conn: aiosqlite.Connection, key: str, task: QueuedTask
+    ) -> Claim | None:
+        existing = await self._get_claim(conn, key)
+        if existing is not None:
+            return existing
+        await self._insert_task(conn, task, key)
+        await self._insert_claim(conn, key, task.id, payload_entry_id(task.payload))
+        return None
 
     # -------------------------------------------------------------------------
     # Task Queue Operations
@@ -248,84 +458,29 @@ class Repository:
         Args:
             task: Task to enqueue.
         """
-        await self._insert_task(task)
-        await self.conn.commit()
+        async with self._write() as conn:
+            await self._insert_task(conn, task)
 
-    async def _insert_task(
-        self, task: QueuedTask, dedupe_key: str | None = None
-    ) -> int:
-        """Insert a task row without committing.
-
-        When dedupe_key is given, the row is inserted only if the key is not
-        yet claimed, and the claim is written by a trigger in the same
-        statement (atomic, so no rollback is needed on the shared connection).
-
-        Returns:
-            Number of rows inserted (0 when the key was already claimed).
-        """
-        cursor = await self.conn.execute(
-            """
-            INSERT INTO task_queue
-                (id, task_type, priority, payload, status, created_at,
-                 retry_count, dedupe_key)
-            SELECT ?, ?, ?, ?, ?, ?, ?, ?
-            WHERE ? IS NULL
-               OR NOT EXISTS (SELECT 1 FROM review_dedupe WHERE dedupe_key = ?)
-            """,
-            (
-                task.id,
-                task.task_type.value,
-                task.priority.value,
-                json.dumps(task.payload),
-                task.status.value,
-                task.created_at.isoformat(),
-                task.retry_count,
-                dedupe_key,
-                dedupe_key,
-                dedupe_key,
-            ),
-        )
-        return cursor.rowcount
-
-    async def enqueue_review_if_new(
+    async def enqueue_if_unclaimed(
         self, dedupe_key: str, task: QueuedTask
-    ) -> str | None:
-        """Atomically claim a review dedupe key and enqueue its task.
+    ) -> Claim | None:
+        """Atomically claim a dedupe key and enqueue its task.
 
-        The claim and the task are written by one SQL statement, so there is
-        no multi-statement transaction on the shared connection and nothing to
-        roll back (a cancel can never strand an orphan claim, and other
-        callers' uncommitted work is never discarded).
+        The claim check, task insert and claim insert are one isolated
+        transaction, committed before any other caller can observe them; a
+        cancel or failure rolls back both rows.
 
         Args:
-            dedupe_key: Key identifying the learning being reviewed.
-            task: Review task to enqueue when the key is new.
+            dedupe_key: Key identifying the job (e.g. the learning reviewed).
+            task: Task to enqueue when the key is new; its payload entry_id
+                is recorded as the claim's canonical entry.
 
         Returns:
             None if the key was new (task enqueued and committed), else the
-            existing task ID (nothing written or committed).
+            existing claim (nothing written).
         """
-        async with self._review_lock:
-            if await self._insert_task(task, dedupe_key) == 1:
-                await self.conn.commit()
-                return None
-
-            cursor = await self.conn.execute(
-                "SELECT task_id FROM review_dedupe WHERE dedupe_key = ?",
-                (dedupe_key,),
-            )
-            row = await cursor.fetchone()
-            return row["task_id"] if row else None
-
-    async def get_dlq_entry_for_task(self, task_id: str) -> DeadLetterEntry | None:
-        """Get the DLQ entry whose original task ID is task_id, if any."""
-        cursor = await self.conn.execute(
-            "SELECT * FROM dead_letter_queue WHERE original_task_id = ? "
-            "ORDER BY failed_at DESC LIMIT 1",
-            (task_id,),
-        )
-        row = await cursor.fetchone()
-        return self._row_to_dlq_entry(row) if row else None
+        async with self._write() as conn:
+            return await self._enqueue_claimed(conn, dedupe_key, task)
 
     async def get_next_task(self) -> QueuedTask | None:
         """Get the next pending task by priority and creation time.
@@ -333,20 +488,27 @@ class Repository:
         Returns:
             Next task to process, or None if queue is empty.
         """
-        cursor = await self.conn.execute(
-            """
-            SELECT * FROM task_queue
-            WHERE status = 'pending'
-            ORDER BY priority ASC, created_at ASC
-            LIMIT 1
-            """
-        )
-        row = await cursor.fetchone()
+        async with self._read() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT * FROM task_queue
+                WHERE status = 'pending'
+                ORDER BY priority ASC, created_at ASC
+                LIMIT 1
+                """
+            )
+            row = await cursor.fetchone()
+        return self._row_to_task(row) if row else None
 
-        if row is None:
-            return None
-
-        return self._row_to_task(row)
+    async def get_tasks_by_status(self, status: TaskStatus) -> list[QueuedTask]:
+        """Get all tasks in a status, oldest first."""
+        async with self._read() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM task_queue WHERE status = ? ORDER BY created_at ASC",
+                (status.value,),
+            )
+            rows = await cursor.fetchall()
+        return [self._row_to_task(row) for row in rows]
 
     async def get_task(self, task_id: str) -> QueuedTask | None:
         """Get a specific task by ID.
@@ -357,16 +519,13 @@ class Repository:
         Returns:
             Task if found, None otherwise.
         """
-        cursor = await self.conn.execute(
-            "SELECT * FROM task_queue WHERE id = ?",
-            (task_id,),
-        )
-        row = await cursor.fetchone()
-
-        if row is None:
-            return None
-
-        return self._row_to_task(row)
+        async with self._read() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM task_queue WHERE id = ?",
+                (task_id,),
+            )
+            row = await cursor.fetchone()
+        return self._row_to_task(row) if row else None
 
     async def update_task_status(
         self,
@@ -383,30 +542,29 @@ class Repository:
         """
         now = datetime.now(UTC).isoformat()
 
-        if status == TaskStatus.PROCESSING:
-            await self.conn.execute(
-                "UPDATE task_queue SET status = ?, started_at = ? WHERE id = ?",
-                (status.value, now, task_id),
-            )
-        elif status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
-            await self.conn.execute(
-                """
-                UPDATE task_queue
-                SET status = ?, completed_at = ?, error_message = ?
-                WHERE id = ?
-                """,
-                (status.value, now, error_message, task_id),
-            )
-        else:
-            await self.conn.execute(
-                "UPDATE task_queue SET status = ? WHERE id = ?",
-                (status.value, task_id),
-            )
-
-        await self.conn.commit()
+        async with self._write() as conn:
+            if status == TaskStatus.PROCESSING:
+                await conn.execute(
+                    "UPDATE task_queue SET status = ?, started_at = ? WHERE id = ?",
+                    (status.value, now, task_id),
+                )
+            elif status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
+                await conn.execute(
+                    """
+                    UPDATE task_queue
+                    SET status = ?, completed_at = ?, error_message = ?
+                    WHERE id = ?
+                    """,
+                    (status.value, now, error_message, task_id),
+                )
+            else:
+                await conn.execute(
+                    "UPDATE task_queue SET status = ? WHERE id = ?",
+                    (status.value, task_id),
+                )
 
     async def increment_retry(self, task_id: str) -> int:
-        """Increment retry count for a task.
+        """Increment retry count for a task and set it back to pending.
 
         Args:
             task_id: Task identifier.
@@ -414,22 +572,18 @@ class Repository:
         Returns:
             New retry count.
         """
-        await self.conn.execute(
-            """
-            UPDATE task_queue
-            SET retry_count = retry_count + 1, status = 'pending'
-            WHERE id = ?
-            """,
-            (task_id,),
-        )
-        await self.conn.commit()
-
-        cursor = await self.conn.execute(
-            "SELECT retry_count FROM task_queue WHERE id = ?",
-            (task_id,),
-        )
-        row = await cursor.fetchone()
-        return row["retry_count"] if row else 0
+        async with self._write() as conn:
+            cursor = await conn.execute(
+                """
+                UPDATE task_queue
+                SET retry_count = retry_count + 1, status = 'pending'
+                WHERE id = ?
+                RETURNING retry_count
+                """,
+                (task_id,),
+            )
+            rows = list(await cursor.fetchall())
+        return int(rows[0]["retry_count"]) if rows else 0
 
     async def get_pending_count(self) -> int:
         """Get count of pending tasks.
@@ -437,10 +591,11 @@ class Repository:
         Returns:
             Number of pending tasks.
         """
-        cursor = await self.conn.execute(
-            "SELECT COUNT(*) as count FROM task_queue WHERE status = 'pending'"
-        )
-        row = await cursor.fetchone()
+        async with self._read() as conn:
+            cursor = await conn.execute(
+                "SELECT COUNT(*) as count FROM task_queue WHERE status = 'pending'"
+            )
+            row = await cursor.fetchone()
         return row["count"] if row else 0
 
     async def get_queue_stats(self) -> dict[str, int]:
@@ -449,14 +604,15 @@ class Repository:
         Returns:
             Dictionary of status -> count.
         """
-        cursor = await self.conn.execute(
-            """
-            SELECT status, COUNT(*) as count
-            FROM task_queue
-            GROUP BY status
-            """
-        )
-        rows = await cursor.fetchall()
+        async with self._read() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT status, COUNT(*) as count
+                FROM task_queue
+                GROUP BY status
+                """
+            )
+            rows = await cursor.fetchall()
         return {row["status"]: row["count"] for row in rows}
 
     # -------------------------------------------------------------------------
@@ -464,37 +620,28 @@ class Repository:
     # -------------------------------------------------------------------------
 
     async def move_to_dlq(self, task: QueuedTask, error_message: str) -> None:
-        """Move a failed task to the dead letter queue.
+        """Move a failed task to the dead letter queue (one transaction).
 
         Args:
             task: Failed task.
             error_message: Final error message.
         """
-        import uuid
-
-        dlq_id = str(uuid.uuid4())
-
-        await self.conn.execute(
-            """
-            INSERT INTO dead_letter_queue
-                (id, original_task_id, task_type, payload, error_message)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (
-                dlq_id,
-                task.id,
-                task.task_type.value,
-                json.dumps(task.payload),
-                error_message,
-            ),
-        )
-
-        await self.conn.execute(
-            "DELETE FROM task_queue WHERE id = ?",
-            (task.id,),
-        )
-
-        await self.conn.commit()
+        async with self._write() as conn:
+            await conn.execute(
+                """
+                INSERT INTO dead_letter_queue
+                    (id, original_task_id, task_type, payload, error_message)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    task.id,
+                    task.task_type.value,
+                    json.dumps(task.payload),
+                    error_message,
+                ),
+            )
+            await conn.execute("DELETE FROM task_queue WHERE id = ?", (task.id,))
 
     async def get_dlq_count(self) -> int:
         """Get count of tasks in dead letter queue.
@@ -502,10 +649,11 @@ class Repository:
         Returns:
             Number of DLQ entries.
         """
-        cursor = await self.conn.execute(
-            "SELECT COUNT(*) as count FROM dead_letter_queue"
-        )
-        row = await cursor.fetchone()
+        async with self._read() as conn:
+            cursor = await conn.execute(
+                "SELECT COUNT(*) as count FROM dead_letter_queue"
+            )
+            row = await cursor.fetchone()
         return row["count"] if row else 0
 
     async def get_dlq_entries(
@@ -524,27 +672,27 @@ class Repository:
         Returns:
             List of DLQ entries.
         """
-        if task_type:
-            cursor = await self.conn.execute(
-                """
-                SELECT * FROM dead_letter_queue
-                WHERE task_type = ?
-                ORDER BY failed_at DESC
-                LIMIT ? OFFSET ?
-                """,
-                (task_type.value, limit, offset),
-            )
-        else:
-            cursor = await self.conn.execute(
-                """
-                SELECT * FROM dead_letter_queue
-                ORDER BY failed_at DESC
-                LIMIT ? OFFSET ?
-                """,
-                (limit, offset),
-            )
-
-        rows = await cursor.fetchall()
+        async with self._read() as conn:
+            if task_type:
+                cursor = await conn.execute(
+                    """
+                    SELECT * FROM dead_letter_queue
+                    WHERE task_type = ?
+                    ORDER BY failed_at DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (task_type.value, limit, offset),
+                )
+            else:
+                cursor = await conn.execute(
+                    """
+                    SELECT * FROM dead_letter_queue
+                    ORDER BY failed_at DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (limit, offset),
+                )
+            rows = await cursor.fetchall()
         return [self._row_to_dlq_entry(row) for row in rows]
 
     async def get_dlq_entry(self, dlq_id: str) -> DeadLetterEntry | None:
@@ -556,16 +704,18 @@ class Repository:
         Returns:
             DLQ entry if found, None otherwise.
         """
-        cursor = await self.conn.execute(
+        async with self._read() as conn:
+            return await self._fetch_dlq_entry(conn, dlq_id)
+
+    async def _fetch_dlq_entry(
+        self, conn: aiosqlite.Connection, dlq_id: str
+    ) -> DeadLetterEntry | None:
+        cursor = await conn.execute(
             "SELECT * FROM dead_letter_queue WHERE id = ?",
             (dlq_id,),
         )
         row = await cursor.fetchone()
-
-        if row is None:
-            return None
-
-        return self._row_to_dlq_entry(row)
+        return self._row_to_dlq_entry(row) if row else None
 
     async def retry_from_dlq(
         self,
@@ -574,62 +724,62 @@ class Repository:
     ) -> str | None:
         """Move a DLQ entry back to the task queue for retry.
 
+        One isolated transaction reads and consumes the DLQ entry, transfers
+        (or creates) its claim and inserts the new task, so a concurrent
+        second retry of the same entry is a no-op.
+
         Args:
             dlq_id: DLQ entry identifier.
             priority: Priority for the retried task.
 
         Returns:
             New task ID if successful, None if entry not found.
+
+        Raises:
+            ClaimConflictError: The entry's review key is held by another
+                task, so retrying would duplicate that review.
         """
-        import uuid
+        async with self._write() as conn:
+            entry = await self._fetch_dlq_entry(conn, dlq_id)
+            if entry is None:
+                return None
+            task = QueuedTask(
+                id=str(uuid.uuid4()),
+                task_type=entry.task_type,
+                priority=priority,
+                payload=entry.payload,
+                status=TaskStatus.PENDING,
+                created_at=datetime.now(UTC),
+            )
+            key = await self._transfer_claim(conn, entry, task.id)
+            await self._insert_task(conn, task, key)
+            await conn.execute("DELETE FROM dead_letter_queue WHERE id = ?", (dlq_id,))
+        return task.id
 
-        # Get the DLQ entry
-        entry = await self.get_dlq_entry(dlq_id)
-        if entry is None:
-            return None
-
-        # Create new task
-        new_task_id = str(uuid.uuid4())
-        now = datetime.now(UTC).isoformat()
-
-        await self.conn.execute(
-            """
-            INSERT INTO task_queue
-                (id, task_type, priority, payload, status, created_at, retry_count)
-            VALUES (?, ?, ?, ?, 'pending', ?, 0)
-            """,
-            (
-                new_task_id,
-                entry.task_type.value,
-                priority.value,
-                json.dumps(entry.payload),
-                now,
-            ),
-        )
-
-        # Keep any review dedupe claim pointing at the live task, and create
-        # one for pre-upgrade reviews that never had a claim.
-        await self.conn.execute(
-            "UPDATE review_dedupe SET task_id = ? WHERE task_id = ?",
+    async def _transfer_claim(
+        self, conn: aiosqlite.Connection, entry: DeadLetterEntry, new_task_id: str
+    ) -> str | None:
+        """Point the entry's claim at new_task_id; return the claimed key."""
+        cursor = await conn.execute(
+            "UPDATE review_dedupe SET task_id = ? WHERE task_id = ? "
+            "RETURNING dedupe_key",
             (new_task_id, entry.original_task_id),
         )
-        if entry.task_type == TaskType.REVIEW_STAGED:
-            key = review_key_from_payload(entry.payload)
-            if key is not None:
-                await self.conn.execute(
-                    "INSERT OR IGNORE INTO review_dedupe (dedupe_key, task_id) "
-                    "VALUES (?, ?)",
-                    (key, new_task_id),
-                )
-
-        # Remove from DLQ
-        await self.conn.execute(
-            "DELETE FROM dead_letter_queue WHERE id = ?",
-            (dlq_id,),
+        rows = list(await cursor.fetchall())
+        if rows:
+            return str(rows[0]["dedupe_key"])
+        if entry.task_type != TaskType.REVIEW_STAGED:
+            return None
+        key = review_key_from_payload(entry.payload)
+        if key is None:
+            return None
+        holder = await self._get_claim(conn, key)
+        if holder is not None:
+            raise ClaimConflictError(key, holder.task_id)
+        await self._insert_claim(
+            conn, key, new_task_id, payload_entry_id(entry.payload)
         )
-
-        await self.conn.commit()
-        return new_task_id
+        return key
 
     async def delete_from_dlq(self, dlq_id: str) -> bool:
         """Permanently delete an entry from the DLQ.
@@ -640,13 +790,13 @@ class Repository:
         Returns:
             True if deleted, False if not found.
         """
-        cursor = await self.conn.execute(
-            "DELETE FROM dead_letter_queue WHERE id = ? RETURNING id",
-            (dlq_id,),
-        )
-        row = await cursor.fetchone()
-        await self.conn.commit()
-        return row is not None
+        async with self._write() as conn:
+            cursor = await conn.execute(
+                "DELETE FROM dead_letter_queue WHERE id = ? RETURNING id",
+                (dlq_id,),
+            )
+            rows = list(await cursor.fetchall())
+        return bool(rows)
 
     async def clear_dlq(self, task_type: TaskType | None = None) -> int:
         """Clear all entries from the DLQ.
@@ -657,16 +807,16 @@ class Repository:
         Returns:
             Number of entries deleted.
         """
-        if task_type:
-            cursor = await self.conn.execute(
-                "DELETE FROM dead_letter_queue WHERE task_type = ?",
-                (task_type.value,),
-            )
-        else:
-            cursor = await self.conn.execute("DELETE FROM dead_letter_queue")
-
-        await self.conn.commit()
-        return cursor.rowcount
+        async with self._write() as conn:
+            if task_type:
+                cursor = await conn.execute(
+                    "DELETE FROM dead_letter_queue WHERE task_type = ?",
+                    (task_type.value,),
+                )
+            else:
+                cursor = await conn.execute("DELETE FROM dead_letter_queue")
+            deleted = cursor.rowcount
+        return deleted
 
     async def get_dlq_stats(self) -> dict[str, int]:
         """Get DLQ statistics by task type.
@@ -674,14 +824,15 @@ class Repository:
         Returns:
             Dictionary of task_type -> count.
         """
-        cursor = await self.conn.execute(
-            """
-            SELECT task_type, COUNT(*) as count
-            FROM dead_letter_queue
-            GROUP BY task_type
-            """
-        )
-        rows = await cursor.fetchall()
+        async with self._read() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT task_type, COUNT(*) as count
+                FROM dead_letter_queue
+                GROUP BY task_type
+                """
+            )
+            rows = await cursor.fetchall()
         return {row["task_type"]: row["count"] for row in rows}
 
     def _row_to_dlq_entry(self, row: aiosqlite.Row) -> DeadLetterEntry:
@@ -722,25 +873,25 @@ class Repository:
             tokens_input: Input tokens consumed.
             tokens_output: Output tokens generated.
         """
-        await self.conn.execute(
-            """
-            INSERT INTO decision_log
-                (task_id, entry_id, decision, confidence, reason,
-                 model_used, tokens_input, tokens_output)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                task_id,
-                entry_id,
-                decision,
-                confidence,
-                reason,
-                model_used,
-                tokens_input,
-                tokens_output,
-            ),
-        )
-        await self.conn.commit()
+        async with self._write() as conn:
+            await conn.execute(
+                """
+                INSERT INTO decision_log
+                    (task_id, entry_id, decision, confidence, reason,
+                     model_used, tokens_input, tokens_output)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    entry_id,
+                    decision,
+                    confidence,
+                    reason,
+                    model_used,
+                    tokens_input,
+                    tokens_output,
+                ),
+            )
 
     # -------------------------------------------------------------------------
     # Cost Tracking Operations
@@ -763,20 +914,22 @@ class Repository:
             tokens_output: Output tokens generated.
             estimated_cost_usd: Estimated cost in USD.
         """
-        await self.conn.execute(
-            """
-            INSERT INTO cost_log
-                (date, model, tokens_input, tokens_output, estimated_cost_usd, task_count)
-            VALUES (?, ?, ?, ?, ?, 1)
-            ON CONFLICT(date, model) DO UPDATE SET
-                tokens_input = tokens_input + excluded.tokens_input,
-                tokens_output = tokens_output + excluded.tokens_output,
-                estimated_cost_usd = estimated_cost_usd + excluded.estimated_cost_usd,
-                task_count = task_count + 1
-            """,
-            (date, model, tokens_input, tokens_output, estimated_cost_usd),
-        )
-        await self.conn.commit()
+        async with self._write() as conn:
+            await conn.execute(
+                """
+                INSERT INTO cost_log
+                    (date, model, tokens_input, tokens_output,
+                     estimated_cost_usd, task_count)
+                VALUES (?, ?, ?, ?, ?, 1)
+                ON CONFLICT(date, model) DO UPDATE SET
+                    tokens_input = tokens_input + excluded.tokens_input,
+                    tokens_output = tokens_output + excluded.tokens_output,
+                    estimated_cost_usd =
+                        estimated_cost_usd + excluded.estimated_cost_usd,
+                    task_count = task_count + 1
+                """,
+                (date, model, tokens_input, tokens_output, estimated_cost_usd),
+            )
 
     async def get_daily_cost(self, date: str) -> float:
         """Get total cost for a specific date.
@@ -787,11 +940,12 @@ class Repository:
         Returns:
             Total cost in USD.
         """
-        cursor = await self.conn.execute(
-            "SELECT SUM(estimated_cost_usd) as total FROM cost_log WHERE date = ?",
-            (date,),
-        )
-        row = await cursor.fetchone()
+        async with self._read() as conn:
+            cursor = await conn.execute(
+                "SELECT SUM(estimated_cost_usd) as total FROM cost_log WHERE date = ?",
+                (date,),
+            )
+            row = await cursor.fetchone()
         if row is None:
             return 0.0
         return row["total"] or 0.0

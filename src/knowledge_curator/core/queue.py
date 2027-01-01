@@ -22,7 +22,7 @@ from knowledge_curator.core.models import (
     TaskStatus,
     TaskType,
 )
-from knowledge_curator.database.repository import Repository
+from knowledge_curator.database.repository import Claim, Repository
 from knowledge_curator.logging import clear_task_context, set_task_context
 
 # Type alias for task handlers
@@ -101,39 +101,59 @@ class TaskQueue:
 
         return task_id
 
-    async def enqueue_review_if_new(
+    async def enqueue_if_unclaimed(
         self,
+        task_type: TaskType,
         dedupe_key: str,
         payload: dict[str, Any],
         priority: TaskPriority = TaskPriority.HIGH,
-    ) -> tuple[str, bool]:
-        """Atomically claim a review dedupe key and enqueue the review task.
+    ) -> tuple[str, Claim | None]:
+        """Atomically claim a dedupe key and enqueue the task.
 
         Args:
-            dedupe_key: Key identifying the learning being reviewed.
-            payload: Review task payload.
+            task_type: Type of task.
+            dedupe_key: Key identifying the job (enqueued at most once).
+            payload: Task payload (its entry_id becomes the claim's entry).
             priority: Task priority level.
 
         Returns:
-            (task_id, duplicate). For a duplicate, task_id is the ID of the
-            task already holding the claim and nothing is written.
+            (task_id, claim). claim is None when the task was enqueued; for
+            a duplicate it is the existing claim, task_id is the task holding
+            it and nothing is written.
         """
         task = QueuedTask(
             id=str(uuid.uuid4()),
-            task_type=TaskType.REVIEW_STAGED,
+            task_type=task_type,
             priority=priority,
             payload=payload,
             status=TaskStatus.PENDING,
             created_at=datetime.now(UTC),
         )
-        existing = await self.repo.enqueue_review_if_new(dedupe_key, task)
+        existing = await self.repo.enqueue_if_unclaimed(dedupe_key, task)
         if existing is not None:
-            return existing, True
+            return existing.task_id, existing
         logger.info(
             f"Enqueued task {task.id[:8]}... type={task.task_type.value} "
             f"priority={priority.name}"
         )
-        return task.id, False
+        return task.id, None
+
+    async def recover_abandoned_tasks(self) -> int:
+        """Return tasks stranded in 'processing' to the retry path.
+
+        Assumes a single worker per database: at worker startup no task can
+        legitimately be processing, so each one was abandoned by a crash or
+        forced shutdown. Each counts as a failed attempt (so a task that keeps
+        crashing the daemon ends in the DLQ); dedupe claims are untouched.
+
+        Returns:
+            Number of tasks recovered.
+        """
+        abandoned = await self.repo.get_tasks_by_status(TaskStatus.PROCESSING)
+        for task in abandoned:
+            logger.warning(f"Recovering abandoned task {task.id[:8]}...")
+            await self._handle_failure(task, "abandoned while processing")
+        return len(abandoned)
 
     async def process_next(self) -> bool:
         """Process the next task in the queue.
@@ -210,7 +230,8 @@ class TaskQueue:
             poll_interval: Seconds to wait when queue is empty.
         """
         self._running = True
-        logger.info("Task queue processor started")
+        recovered = await self.recover_abandoned_tasks()
+        logger.info(f"Task queue processor started (recovered {recovered} tasks)")
 
         while self._running:
             try:

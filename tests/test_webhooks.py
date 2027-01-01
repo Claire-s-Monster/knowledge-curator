@@ -1,7 +1,9 @@
 """Tests for webhook server and handlers."""
 
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -333,6 +335,44 @@ class TestWebhookServer:
         data = response.json()
         assert data["status"] == "rejected"
         assert "validation errors" in data["error"]
+
+    @staticmethod
+    def _post_with_error(mock_daemon: MagicMock, error: Exception) -> Any:
+        server = WebhookServer(mock_daemon)
+        with TestClient(server.app) as client:
+            server.handlers = MagicMock()
+            server.handlers.handle_event = AsyncMock(side_effect=error)
+            return client.post(
+                "/webhooks/curator",
+                json={
+                    "event_type": "learning.staged",
+                    "payload": {"entry_id": "e-1", "content": {}},
+                    "timestamp": "2026-01-04T12:00:00Z",
+                    "webhook_id": "wh-test",
+                },
+            )
+
+    @pytest.mark.parametrize("message", ["database is locked", "database is busy"])
+    def test_webhook_sqlite_busy_returns_503(
+        self, mock_daemon: MagicMock, message: str
+    ) -> None:
+        """Lock contention means nothing was saved: answer retryably."""
+        response = self._post_with_error(
+            mock_daemon, sqlite3.OperationalError(message)
+        )
+
+        assert response.status_code == 503
+        assert response.headers["retry-after"] == "1"
+
+    def test_webhook_other_sqlite_error_stays_error(
+        self, mock_daemon: MagicMock
+    ) -> None:
+        response = self._post_with_error(
+            mock_daemon, sqlite3.OperationalError("no such table: task_queue")
+        )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "error"
 
     def test_webhook_endpoint_no_handlers(self, mock_daemon: MagicMock) -> None:
         """Test webhook endpoint when handlers not initialized."""

@@ -3,16 +3,18 @@
 Maps webhook events to task queue operations.
 """
 
-import asyncio
 from dataclasses import dataclass
 
 from loguru import logger
 
-from knowledge_curator.clients import KnowledgeBridgeClient
-from knowledge_curator.clients.bridge import CurationDecision
 from knowledge_curator.core.models import TaskPriority, TaskType
 from knowledge_curator.core.queue import TaskQueue
-from knowledge_curator.database.repository import build_review_key
+from knowledge_curator.database.repository import (
+    Claim,
+    build_review_key,
+    duplicate_reject_payload,
+    reject_notice_key,
+)
 from knowledge_curator.webhooks.models import (
     CurationRequestPayload,
     OutcomePayload,
@@ -20,10 +22,6 @@ from knowledge_curator.webhooks.models import (
     WebhookEvent,
     WebhookEventType,
 )
-
-REJECT_NOTIFY_ATTEMPTS = 3
-REJECT_NOTIFY_BACKOFF_SECONDS = 0.2
-DUPLICATE_REJECT_FAILED_EVENT = "duplicate_reject_notify_failed"
 
 
 @dataclass(frozen=True)
@@ -49,20 +47,13 @@ def review_dedupe_key(payload: StagedLearningPayload) -> str:
 class WebhookHandlers:
     """Handles webhook events by creating appropriate tasks."""
 
-    def __init__(
-        self,
-        task_queue: TaskQueue,
-        bridge_client: KnowledgeBridgeClient | None = None,
-    ) -> None:
+    def __init__(self, task_queue: TaskQueue) -> None:
         """Initialize handlers with task queue.
 
         Args:
             task_queue: Task queue for creating tasks.
-            bridge_client: Bridge client for duplicate-rejection notices
-                (None skips the notice and logs a warning).
         """
         self.task_queue = task_queue
-        self.bridge_client = bridge_client
 
     async def handle_event(self, event: WebhookEvent) -> HandleResult:
         """Route event to appropriate handler.
@@ -95,9 +86,10 @@ class WebhookHandlers:
         learning was already claimed (see review_dedupe_key), in which case no
         task is created and the existing task ID is returned as a duplicate.
 
-        The claim and the task insert are one transaction, so a crash never
-        leaves a claim without a task. A duplicate carrying a different
-        entry_id is rejected at the bridge so it does not stay pending.
+        The claim and the task insert are one isolated transaction. A
+        duplicate whose entry_id differs from the claim's recorded canonical
+        entry gets a persisted, enqueue-once reject notice (delivered by the
+        worker with normal retry/DLQ) before the webhook is acknowledged.
 
         Claims are permanent by design: a corrected learning under the same id
         is not re-reviewed, because session-intelligence learning dicts change
@@ -118,7 +110,8 @@ class WebhookHandlers:
         )
 
         key = review_dedupe_key(payload)
-        task_id, duplicate = await self.task_queue.enqueue_review_if_new(
+        task_id, claim = await self.task_queue.enqueue_if_unclaimed(
+            TaskType.REVIEW_STAGED,
             key,
             {
                 "entry_id": payload.entry_id,
@@ -130,83 +123,41 @@ class WebhookHandlers:
             },
             priority=TaskPriority.HIGH,
         )
-        if duplicate:
+        if claim is not None:
             logger.info(f"Duplicate learning.staged for {key}; existing task {task_id}")
-            await self._reject_restaged_duplicate(payload, task_id)
+            await self._queue_duplicate_reject(payload, claim)
 
-        return HandleResult(task_id=task_id, duplicate=duplicate)
+        return HandleResult(task_id=task_id, duplicate=claim is not None)
 
-    async def _reject_restaged_duplicate(
-        self, payload: StagedLearningPayload, existing_task_id: str
+    async def _queue_duplicate_reject(
+        self, payload: StagedLearningPayload, claim: Claim
     ) -> None:
-        """Tell the bridge a re-staged duplicate entry was rejected.
+        """Persist a one-time bridge rejection for a re-staged duplicate.
 
-        Skipped when the entry_id matches the original task's (plain
-        redelivery). Never raises: notification failure must not fail the
-        webhook.
+        Rejects only when the claim's canonical entry is known and differs
+        from this entry (a plain redelivery of the canonical entry, or an
+        unknown canonical entry, is never rejected).
         """
-        try:
-            repo = self.task_queue.repo
-            original = await repo.get_task(existing_task_id)
-            original_payload = original.payload if original is not None else None
-            if original_payload is None:
-                # A review moved to the DLQ no longer has a queue row; its own
-                # redelivery must not be rejected while it awaits retry.
-                dlq_entry = await repo.get_dlq_entry_for_task(existing_task_id)
-                original_payload = dlq_entry.payload if dlq_entry else None
-            original_entry_id = (
-                str(original_payload.get("entry_id", "unknown"))
-                if original_payload is not None
-                else "unknown"
-            )
-            if original_entry_id.strip() == payload.entry_id.strip():
-                return
-
-            if self.bridge_client is None:
-                logger.warning(
-                    f"No bridge client; entry {payload.entry_id} left undecided "
-                    f"(duplicate of {original_entry_id})"
-                )
-                return
-
-            content_id = payload.content.get("id")
-            decision = CurationDecision(
-                entry_id=payload.entry_id,
-                decision="reject",
-                reason=(
-                    f"duplicate of staged entry {original_entry_id} "
-                    f"(learning {content_id})"
-                ),
-                confidence=1.0,
-            )
-            if not await self._notify_with_retry(self.bridge_client, decision):
-                logger.warning(
-                    f"{DUPLICATE_REJECT_FAILED_EVENT}: entry {payload.entry_id} "
-                    f"left pending at bridge after {REJECT_NOTIFY_ATTEMPTS} attempts"
-                )
-        except Exception as e:
+        entry_id = payload.entry_id.strip()
+        if claim.entry_id is None:
             logger.warning(
-                f"{DUPLICATE_REJECT_FAILED_EVENT}: entry {payload.entry_id}: {e}"
+                f"Duplicate entry {entry_id} left undecided: canonical entry "
+                f"of task {claim.task_id} is unknown"
             )
+            return
+        if claim.entry_id == entry_id:
+            return
 
-    @staticmethod
-    async def _notify_with_retry(
-        client: KnowledgeBridgeClient, decision: CurationDecision
-    ) -> bool:
-        """Send a decision, retrying a bounded number of times with backoff.
-
-        Returns True on success, False when every attempt failed or returned
-        a falsy result. Never raises except for cancellation.
-        """
-        for attempt in range(1, REJECT_NOTIFY_ATTEMPTS + 1):
-            try:
-                if await client.notify_decision(decision):
-                    return True
-            except Exception as e:
-                logger.debug(f"Reject notice attempt {attempt} raised: {e}")
-            if attempt < REJECT_NOTIFY_ATTEMPTS:
-                await asyncio.sleep(REJECT_NOTIFY_BACKOFF_SECONDS * attempt)
-        return False
+        _, existing = await self.task_queue.enqueue_if_unclaimed(
+            TaskType.NOTIFY_DECISION,
+            reject_notice_key(entry_id),
+            duplicate_reject_payload(
+                entry_id, claim.entry_id, payload.content.get("id")
+            ),
+            priority=TaskPriority.HIGH,
+        )
+        if existing is None:
+            logger.info(f"Queued duplicate rejection for entry {entry_id}")
 
     async def _handle_outcome_reported(self, event: WebhookEvent) -> HandleResult:
         """Handle outcome.reported events.

@@ -6,6 +6,7 @@ Provides HTTP endpoints for:
 - Status information
 """
 
+import sqlite3
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -18,6 +19,7 @@ from pydantic import ValidationError
 
 from knowledge_curator import __version__
 from knowledge_curator.core.models import TaskPriority, TaskType
+from knowledge_curator.database.repository import ClaimConflictError
 from knowledge_curator.metrics import get_metrics
 from knowledge_curator.webhooks.handlers import WebhookHandlers
 from knowledge_curator.webhooks.models import (
@@ -33,6 +35,12 @@ from knowledge_curator.webhooks.models import (
 
 if TYPE_CHECKING:
     from knowledge_curator.daemon import CuratorDaemon
+
+
+def is_sqlite_busy(exc: sqlite3.OperationalError) -> bool:
+    """True for SQLite lock contention (SQLITE_BUSY / SQLITE_LOCKED)."""
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
 
 
 class WebhookServer:
@@ -57,10 +65,7 @@ class WebhookServer:
             """Manage server lifecycle."""
             self.start_time = time.time()
             if self.daemon.task_queue:
-                self.handlers = WebhookHandlers(
-                    self.daemon.task_queue,
-                    bridge_client=self.daemon.bridge_client,
-                )
+                self.handlers = WebhookHandlers(self.daemon.task_queue)
             logger.info("Webhook server started")
             yield
             logger.info("Webhook server stopped")
@@ -219,12 +224,27 @@ class WebhookServer:
                 error=str(e),
             )
 
+        except sqlite3.OperationalError as e:
+            if not is_sqlite_busy(e):
+                return self._internal_error(e)
+            # Nothing was saved: answer retryably so the bridge redelivers.
+            logger.warning(f"Database busy while handling webhook: {e}")
+            raise HTTPException(
+                status_code=503,
+                detail="Database busy; retry later",
+                headers={"Retry-After": "1"},
+            ) from e
+
         except Exception as e:
-            logger.exception(f"Webhook handling error: {e}")
-            return WebhookResponse(
-                status="error",
-                error="Internal server error",
-            )
+            return self._internal_error(e)
+
+    @staticmethod
+    def _internal_error(exc: Exception) -> WebhookResponse:
+        logger.exception(f"Webhook handling error: {exc}")
+        return WebhookResponse(
+            status="error",
+            error="Internal server error",
+        )
 
     async def _health_check(self) -> HealthResponse:
         """Perform health check.
@@ -381,10 +401,17 @@ class WebhookServer:
         priority_str = request.priority if request else "high"
         priority = priority_map.get(priority_str.lower(), TaskPriority.HIGH)
 
-        new_task_id = await self.daemon.repository.retry_from_dlq(
-            dlq_id=dlq_id,
-            priority=priority,
-        )
+        try:
+            new_task_id = await self.daemon.repository.retry_from_dlq(
+                dlq_id=dlq_id,
+                priority=priority,
+            )
+        except ClaimConflictError as e:
+            logger.warning(f"Refused DLQ retry {dlq_id[:8]}...: {e}")
+            return DLQRetryResponse(
+                status="error",
+                error=f"Duplicate review: learning already held by task {e.task_id}",
+            )
 
         if new_task_id is None:
             return DLQRetryResponse(
