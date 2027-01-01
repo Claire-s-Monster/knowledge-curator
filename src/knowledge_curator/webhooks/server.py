@@ -57,7 +57,10 @@ class WebhookServer:
             """Manage server lifecycle."""
             self.start_time = time.time()
             if self.daemon.task_queue:
-                self.handlers = WebhookHandlers(self.daemon.task_queue)
+                self.handlers = WebhookHandlers(
+                    self.daemon.task_queue,
+                    bridge_client=self.daemon.bridge_client,
+                )
             logger.info("Webhook server started")
             yield
             logger.info("Webhook server stopped")

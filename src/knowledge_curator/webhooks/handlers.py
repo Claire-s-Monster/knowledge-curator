@@ -3,13 +3,15 @@
 Maps webhook events to task queue operations.
 """
 
-import uuid
 from dataclasses import dataclass
 
 from loguru import logger
 
+from knowledge_curator.clients import KnowledgeBridgeClient
+from knowledge_curator.clients.bridge import CurationDecision
 from knowledge_curator.core.models import TaskPriority, TaskType
 from knowledge_curator.core.queue import TaskQueue
+from knowledge_curator.database.repository import build_review_key
 from knowledge_curator.webhooks.models import (
     CurationRequestPayload,
     OutcomePayload,
@@ -30,25 +32,32 @@ class HandleResult:
 def review_dedupe_key(payload: StagedLearningPayload) -> str:
     """Build the dedupe key for a staged learning.
 
-    Uses the stable original learning id (content["id"]) when present, else
-    falls back to the staged entry_id. Namespaced by source.
+    Uses the stable original learning id (content["id"], str or non-bool int,
+    stripped) when present, else falls back to the stripped staged entry_id.
+    Namespaced by normalised source (stripped, lowercased, default
+    session-intelligence). The key is a JSON array, so delimiters inside any
+    part cannot collide with another key.
     """
-    content_id = payload.content.get("id")
-    if isinstance(content_id, str) and content_id:
-        return f"{payload.source}:learning:{content_id}"
-    return f"{payload.source}:entry:{payload.entry_id}"
+    return build_review_key(payload.source, payload.content, payload.entry_id)
 
 
 class WebhookHandlers:
     """Handles webhook events by creating appropriate tasks."""
 
-    def __init__(self, task_queue: TaskQueue) -> None:
+    def __init__(
+        self,
+        task_queue: TaskQueue,
+        bridge_client: KnowledgeBridgeClient | None = None,
+    ) -> None:
         """Initialize handlers with task queue.
 
         Args:
             task_queue: Task queue for creating tasks.
+            bridge_client: Bridge client for duplicate-rejection notices
+                (None skips the notice and logs a warning).
         """
         self.task_queue = task_queue
+        self.bridge_client = bridge_client
 
     async def handle_event(self, event: WebhookEvent) -> HandleResult:
         """Route event to appropriate handler.
@@ -81,8 +90,14 @@ class WebhookHandlers:
         learning was already claimed (see review_dedupe_key), in which case no
         task is created and the existing task ID is returned as a duplicate.
 
-        Limitation: if enqueue fails after the key is claimed, the key stays
-        claimed and a later re-stage is ignored. DLQ retry is the recovery path.
+        The claim and the task insert are one transaction, so a crash never
+        leaves a claim without a task. A duplicate carrying a different
+        entry_id is rejected at the bridge so it does not stay pending.
+
+        Claims are permanent by design: a corrected learning under the same id
+        is not re-reviewed, because session-intelligence learning dicts change
+        on every use (success_count, last_used), so content-hash keys would
+        recreate the flood.
 
         Args:
             event: Webhook event.
@@ -98,18 +113,9 @@ class WebhookHandlers:
         )
 
         key = review_dedupe_key(payload)
-        new_id = str(uuid.uuid4())
-        existing = await self.task_queue.claim_review_key(key, new_id)
-        if existing is not None:
-            logger.info(
-                f"Duplicate learning.staged for {key}; existing task {existing}"
-            )
-            return HandleResult(task_id=existing, duplicate=True)
-
-        task_id = await self.task_queue.enqueue(
-            task_id=new_id,
-            task_type=TaskType.REVIEW_STAGED,
-            payload={
+        task_id, duplicate = await self.task_queue.enqueue_review_if_new(
+            key,
+            {
                 "entry_id": payload.entry_id,
                 "content": payload.content,
                 "source": payload.source,
@@ -119,8 +125,58 @@ class WebhookHandlers:
             },
             priority=TaskPriority.HIGH,
         )
+        if duplicate:
+            logger.info(f"Duplicate learning.staged for {key}; existing task {task_id}")
+            await self._reject_restaged_duplicate(payload, task_id)
 
-        return HandleResult(task_id=task_id)
+        return HandleResult(task_id=task_id, duplicate=duplicate)
+
+    async def _reject_restaged_duplicate(
+        self, payload: StagedLearningPayload, existing_task_id: str
+    ) -> None:
+        """Tell the bridge a re-staged duplicate entry was rejected.
+
+        Skipped when the entry_id matches the original task's (plain
+        redelivery). Never raises: notification failure must not fail the
+        webhook.
+        """
+        try:
+            original = await self.task_queue.repo.get_task(existing_task_id)
+            original_entry_id = (
+                str(original.payload.get("entry_id", "unknown"))
+                if original is not None
+                else "unknown"
+            )
+            if original_entry_id.strip() == payload.entry_id.strip():
+                return
+
+            if self.bridge_client is None:
+                logger.warning(
+                    f"No bridge client; entry {payload.entry_id} left undecided "
+                    f"(duplicate of {original_entry_id})"
+                )
+                return
+
+            content_id = payload.content.get("id")
+            ok = await self.bridge_client.notify_decision(
+                CurationDecision(
+                    entry_id=payload.entry_id,
+                    decision="reject",
+                    reason=(
+                        f"duplicate of staged entry {original_entry_id} "
+                        f"(learning {content_id})"
+                    ),
+                    confidence=1.0,
+                )
+            )
+            if not ok:
+                logger.warning(
+                    f"Bridge rejected/failed duplicate notice for {payload.entry_id}"
+                )
+        except Exception as e:
+            logger.warning(
+                f"Failed to notify duplicate for entry {payload.entry_id}: {e}"
+            )
 
     async def _handle_outcome_reported(self, event: WebhookEvent) -> HandleResult:
         """Handle outcome.reported events.

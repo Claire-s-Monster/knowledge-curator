@@ -1,13 +1,21 @@
 """Tests for learning.staged review deduplication."""
 
 import asyncio
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from knowledge_curator.config import Settings
+from knowledge_curator.core.models import (
+    QueuedTask,
+    TaskPriority,
+    TaskStatus,
+    TaskType,
+)
 from knowledge_curator.core.queue import TaskQueue
 from knowledge_curator.database.repository import Repository
 from knowledge_curator.webhooks.handlers import (
@@ -64,12 +72,16 @@ class TestReviewDedupeKey:
         payload = StagedLearningPayload(
             entry_id="e-1", content={"id": "learn_abc"}, source="src"
         )
-        assert review_dedupe_key(payload) == "src:learning:learn_abc"
+        assert review_dedupe_key(payload) == json.dumps(
+            ["src", "learning", "learn_abc"]
+        )
 
-    @pytest.mark.parametrize("content", [{}, {"id": ""}, {"id": 5}, {"id": None}])
+    @pytest.mark.parametrize(
+        "content", [{}, {"id": ""}, {"id": "  "}, {"id": None}, {"id": [1]}]
+    )
     def test_falls_back_to_entry_id(self, content: dict[str, Any]) -> None:
         payload = StagedLearningPayload(entry_id="e-1", content=content, source="src")
-        assert review_dedupe_key(payload) == "src:entry:e-1"
+        assert review_dedupe_key(payload) == json.dumps(["src", "entry", "e-1"])
 
 
 class TestReviewDedupe:
@@ -145,27 +157,216 @@ class TestReviewDedupe:
         assert await _task_count(repo) == 1
 
 
-class TestClaimReviewKey:
-    """Tests for Repository.claim_review_key."""
+def _task(task_id: str, entry_id: str = "e-1", source: str = "src") -> QueuedTask:
+    return QueuedTask(
+        id=task_id,
+        task_type=TaskType.REVIEW_STAGED,
+        priority=TaskPriority.HIGH,
+        payload={"entry_id": entry_id, "content": {"id": "learn_1"}, "source": source},
+        status=TaskStatus.PENDING,
+        created_at=datetime.now(UTC),
+    )
+
+
+async def _claim_rows(repo: Repository) -> dict[str, str]:
+    cursor = await repo.conn.execute("SELECT dedupe_key, task_id FROM review_dedupe")
+    return {row[0]: row[1] for row in await cursor.fetchall()}
+
+
+class TestEnqueueReviewIfNew:
+    """Tests for Repository.enqueue_review_if_new."""
 
     @pytest.mark.asyncio
-    async def test_first_claim_none_second_returns_first_id(
-        self, repo: Repository
-    ) -> None:
-        assert await repo.claim_review_key("k", "task-1") is None
-        assert await repo.claim_review_key("k", "task-2") == "task-1"
+    async def test_first_none_second_returns_first_id(self, repo: Repository) -> None:
+        assert await repo.enqueue_review_if_new("k", _task("task-1")) is None
+        assert await repo.enqueue_review_if_new("k", _task("task-2")) == "task-1"
+        assert await _task_count(repo) == 1
 
     @pytest.mark.asyncio
     async def test_key_persists_across_reconnect(self, tmp_path: Path) -> None:
         db_path = tmp_path / "persist.db"
         first = Repository(db_path)
         await first.connect()
-        assert await first.claim_review_key("k", "task-1") is None
+        assert await first.enqueue_review_if_new("k", _task("task-1")) is None
         await first.close()
 
         second = Repository(db_path)
         await second.connect()
         try:
-            assert await second.claim_review_key("k", "task-2") == "task-1"
+            assert await second.enqueue_review_if_new("k", _task("task-2")) == "task-1"
         finally:
             await second.close()
+
+    @pytest.mark.asyncio
+    async def test_failed_task_insert_leaves_no_claim(
+        self,
+        handlers: WebhookHandlers,
+        repo: Repository,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async def boom(task: QueuedTask) -> None:
+            raise RuntimeError("insert failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(repo, "_insert_task", boom)
+            with pytest.raises(RuntimeError):
+                await handlers.handle_event(_event("e-1", {"id": "learn_1"}))
+
+        assert await _claim_rows(repo) == {}
+        assert await _task_count(repo) == 0
+
+        result = await handlers.handle_event(_event("e-1", {"id": "learn_1"}))
+        assert result.duplicate is False
+        assert await _task_count(repo) == 1
+        assert len(await _claim_rows(repo)) == 1
+
+
+class TestDuplicateNotification:
+    """Re-staged duplicates get a rejection at the bridge."""
+
+    @pytest.fixture
+    def bridge(self) -> AsyncMock:
+        client = AsyncMock()
+        client.notify_decision = AsyncMock(return_value=True)
+        return client
+
+    @pytest.fixture
+    def notifying(
+        self, repo: Repository, tmp_path: Path, bridge: AsyncMock
+    ) -> WebhookHandlers:
+        settings = Settings(db_path=tmp_path / "dedupe.db", log_level="DEBUG")
+        return WebhookHandlers(TaskQueue(repo, settings), bridge_client=bridge)
+
+    @pytest.mark.asyncio
+    async def test_different_entry_id_notifies_rejection(
+        self, notifying: WebhookHandlers, bridge: AsyncMock
+    ) -> None:
+        await notifying.handle_event(_event("e-1", {"id": "learn_1"}))
+        second = await notifying.handle_event(_event("e-2", {"id": "learn_1"}))
+
+        assert second.duplicate is True
+        bridge.notify_decision.assert_awaited_once()
+        decision = bridge.notify_decision.await_args.args[0]
+        assert decision.entry_id == "e-2"
+        assert decision.decision == "reject"
+        assert decision.reason == "duplicate of staged entry e-1 (learning learn_1)"
+
+    @pytest.mark.asyncio
+    async def test_same_entry_id_does_not_notify(
+        self, notifying: WebhookHandlers, bridge: AsyncMock
+    ) -> None:
+        await notifying.handle_event(_event("e-1", {"id": "learn_1"}))
+        second = await notifying.handle_event(_event("e-1", {"id": "learn_1"}))
+
+        assert second.duplicate is True
+        bridge.notify_decision.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_notify_exception_still_duplicate(
+        self, notifying: WebhookHandlers, bridge: AsyncMock
+    ) -> None:
+        bridge.notify_decision.side_effect = RuntimeError("bridge down")
+        await notifying.handle_event(_event("e-1", {"id": "learn_1"}))
+        second = await notifying.handle_event(_event("e-2", {"id": "learn_1"}))
+
+        assert second.duplicate is True
+        bridge.notify_decision.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_missing_original_task_reports_unknown(
+        self, notifying: WebhookHandlers, repo: Repository, bridge: AsyncMock
+    ) -> None:
+        first = await notifying.handle_event(_event("e-1", {"id": "learn_1"}))
+        await repo.conn.execute("DELETE FROM task_queue WHERE id = ?", (first.task_id,))
+        await repo.conn.commit()
+
+        await notifying.handle_event(_event("e-2", {"id": "learn_1"}))
+
+        decision = bridge.notify_decision.await_args.args[0]
+        assert "duplicate of staged entry unknown" in decision.reason
+
+    @pytest.mark.asyncio
+    async def test_without_bridge_client_duplicate_still_returned(
+        self, handlers: WebhookHandlers
+    ) -> None:
+        await handlers.handle_event(_event("e-1", {"id": "learn_1"}))
+        second = await handlers.handle_event(_event("e-2", {"id": "learn_1"}))
+
+        assert second.duplicate is True
+
+
+class TestDlqRetryKeepsClaim:
+    """DLQ retry re-points the dedupe claim at the new task."""
+
+    @pytest.mark.asyncio
+    async def test_claim_points_at_retried_task(
+        self, handlers: WebhookHandlers, repo: Repository
+    ) -> None:
+        first = await handlers.handle_event(_event("e-1", {"id": "learn_1"}))
+        task = await repo.get_task(first.task_id)
+        assert task is not None
+        await repo.move_to_dlq(task, "boom")
+        entries = await repo.get_dlq_entries()
+
+        new_id = await repo.retry_from_dlq(entries[0].id)
+
+        assert new_id is not None
+        assert new_id != first.task_id
+        assert list((await _claim_rows(repo)).values()) == [new_id]
+        again = await handlers.handle_event(_event("e-2", {"id": "learn_1"}))
+        assert again == HandleResult(task_id=new_id, duplicate=True)
+
+
+class TestBackfill:
+    """Schema init claims keys for pre-existing live review tasks."""
+
+    @pytest.mark.asyncio
+    async def test_pending_review_task_gets_claim_and_init_is_idempotent(
+        self, repo: Repository
+    ) -> None:
+        await repo.enqueue_task(_task("old-1", entry_id="e-1", source="Src"))
+        done = _task("old-2", entry_id="e-2")
+        done.status = TaskStatus.COMPLETED
+        await repo.enqueue_task(done)
+        assert await _claim_rows(repo) == {}
+
+        await repo._init_schema()
+        await repo._init_schema()
+
+        assert await _claim_rows(repo) == {
+            json.dumps(["src", "learning", "learn_1"]): "old-1"
+        }
+
+
+class TestKeyNormalisation:
+    """Normalisation and collision resistance of the key."""
+
+    @staticmethod
+    def _key(entry_id: str, content: dict[str, Any], source: str) -> str:
+        return review_dedupe_key(
+            StagedLearningPayload(entry_id=entry_id, content=content, source=source)
+        )
+
+    def test_int_and_padded_str_ids_match(self) -> None:
+        assert self._key("e", {"id": 42}, "s") == self._key("e", {"id": " 42 "}, "s")
+
+    def test_bool_id_falls_back(self) -> None:
+        assert self._key("e-1", {"id": True}, "s") == json.dumps(["s", "entry", "e-1"])
+
+    def test_source_normalised(self) -> None:
+        assert self._key("e", {"id": "x"}, " Session-Intelligence ") == self._key(
+            "e", {"id": "x"}, "session-intelligence"
+        )
+
+    def test_blank_source_defaults(self) -> None:
+        assert self._key("e", {"id": "x"}, "  ") == self._key(
+            "e", {"id": "x"}, "session-intelligence"
+        )
+
+    def test_entry_id_stripped(self) -> None:
+        assert self._key(" e-1 ", {}, "s") == self._key("e-1", {}, "s")
+
+    def test_delimiter_collision_is_impossible(self) -> None:
+        first = self._key("ignored", {"id": "x:entry:y"}, "s")
+        second = self._key("y", {"pattern": "a"}, "s:learning:x")
+        assert first != second

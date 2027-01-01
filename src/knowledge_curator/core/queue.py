@@ -101,13 +101,39 @@ class TaskQueue:
 
         return task_id
 
-    async def claim_review_key(self, dedupe_key: str, task_id: str) -> str | None:
-        """Claim a review dedupe key.
+    async def enqueue_review_if_new(
+        self,
+        dedupe_key: str,
+        payload: dict[str, Any],
+        priority: TaskPriority = TaskPriority.HIGH,
+    ) -> tuple[str, bool]:
+        """Atomically claim a review dedupe key and enqueue the review task.
+
+        Args:
+            dedupe_key: Key identifying the learning being reviewed.
+            payload: Review task payload.
+            priority: Task priority level.
 
         Returns:
-            None if newly claimed, else the existing task ID.
+            (task_id, duplicate). For a duplicate, task_id is the ID of the
+            task already holding the claim and nothing is written.
         """
-        return await self.repo.claim_review_key(dedupe_key, task_id)
+        task = QueuedTask(
+            id=str(uuid.uuid4()),
+            task_type=TaskType.REVIEW_STAGED,
+            priority=priority,
+            payload=payload,
+            status=TaskStatus.PENDING,
+            created_at=datetime.now(UTC),
+        )
+        existing = await self.repo.enqueue_review_if_new(dedupe_key, task)
+        if existing is not None:
+            return existing, True
+        logger.info(
+            f"Enqueued task {task.id[:8]}... type={task.task_type.value} "
+            f"priority={priority.name}"
+        )
+        return task.id, False
 
     async def process_next(self) -> bool:
         """Process the next task in the queue.

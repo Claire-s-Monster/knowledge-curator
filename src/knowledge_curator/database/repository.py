@@ -7,9 +7,11 @@ Provides persistent storage for:
 - Cost tracking
 """
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import aiosqlite
 
@@ -97,6 +99,29 @@ CREATE INDEX IF NOT EXISTS idx_cost_date ON cost_log(date);
 """
 
 
+DEFAULT_REVIEW_SOURCE = "session-intelligence"
+
+
+def build_review_key(source: object, content: dict[str, Any], entry_id: object) -> str:
+    """Build the review dedupe key for a staged learning.
+
+    Source is stripped, lowercased and defaults to session-intelligence. The
+    stable original learning id (content["id"], str or non-bool int, stripped)
+    is preferred; otherwise the stripped staged entry_id is used. The key is a
+    JSON array, so delimiter characters in any part cannot cause collisions.
+    """
+    src = (source.strip().lower() if isinstance(source, str) else "") or (
+        DEFAULT_REVIEW_SOURCE
+    )
+    raw_id = content.get("id")
+    if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool):
+        learning_id = str(raw_id).strip()
+        if learning_id:
+            return json.dumps([src, "learning", learning_id])
+    entry = str(entry_id).strip() if entry_id is not None else ""
+    return json.dumps([src, "entry", entry])
+
+
 class Repository:
     """Async SQLite repository for curator data."""
 
@@ -108,6 +133,7 @@ class Repository:
         """
         self.db_path = db_path
         self._connection: aiosqlite.Connection | None = None
+        self._review_lock = asyncio.Lock()
 
     async def connect(self) -> None:
         """Open database connection and initialize schema."""
@@ -140,7 +166,35 @@ class Repository:
                 (SCHEMA_VERSION,),
             )
 
+        await self._backfill_review_dedupe()
         await self._connection.commit()
+
+    async def _backfill_review_dedupe(self) -> None:
+        """Claim dedupe keys for live review tasks (idempotent upgrade step)."""
+        cursor = await self.conn.execute(
+            "SELECT id, payload FROM task_queue "
+            "WHERE task_type = ? AND status IN ('pending', 'processing') "
+            "ORDER BY created_at ASC",
+            (TaskType.REVIEW_STAGED.value,),
+        )
+        for row in await cursor.fetchall():
+            try:
+                payload = json.loads(row["payload"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            content = payload.get("content")
+            key = build_review_key(
+                payload.get("source"),
+                content if isinstance(content, dict) else {},
+                payload.get("entry_id"),
+            )
+            await self.conn.execute(
+                "INSERT OR IGNORE INTO review_dedupe (dedupe_key, task_id) "
+                "VALUES (?, ?)",
+                (key, row["id"]),
+            )
 
     @property
     def conn(self) -> aiosqlite.Connection:
@@ -159,6 +213,11 @@ class Repository:
         Args:
             task: Task to enqueue.
         """
+        await self._insert_task(task)
+        await self.conn.commit()
+
+    async def _insert_task(self, task: QueuedTask) -> None:
+        """Insert a task row without committing."""
         await self.conn.execute(
             """
             INSERT INTO task_queue
@@ -175,33 +234,41 @@ class Repository:
                 task.retry_count,
             ),
         )
-        await self.conn.commit()
 
-    async def claim_review_key(self, dedupe_key: str, task_id: str) -> str | None:
-        """Atomically claim a review dedupe key.
+    async def enqueue_review_if_new(
+        self, dedupe_key: str, task: QueuedTask
+    ) -> str | None:
+        """Claim a review dedupe key and enqueue its task in one transaction.
 
         Args:
             dedupe_key: Key identifying the learning being reviewed.
-            task_id: Task ID to associate with the key.
+            task: Review task to enqueue when the key is new.
 
         Returns:
-            None if the key was newly claimed, else the existing task ID.
+            None if the key was new (task enqueued and committed), else the
+            existing task ID (nothing written or committed).
         """
-        cursor = await self.conn.execute(
-            "INSERT OR IGNORE INTO review_dedupe (dedupe_key, task_id) VALUES (?, ?)",
-            (dedupe_key, task_id),
-        )
-        inserted = cursor.rowcount == 1
-        if not inserted:
+        async with self._review_lock:
             cursor = await self.conn.execute(
-                "SELECT task_id FROM review_dedupe WHERE dedupe_key = ?",
-                (dedupe_key,),
+                "INSERT OR IGNORE INTO review_dedupe (dedupe_key, task_id) "
+                "VALUES (?, ?)",
+                (dedupe_key, task.id),
             )
-            row = await cursor.fetchone()
-            await self.conn.commit()
-            return row["task_id"] if row else None
-        await self.conn.commit()
-        return None
+            if cursor.rowcount != 1:
+                cursor = await self.conn.execute(
+                    "SELECT task_id FROM review_dedupe WHERE dedupe_key = ?",
+                    (dedupe_key,),
+                )
+                row = await cursor.fetchone()
+                return row["task_id"] if row else None
+
+            try:
+                await self._insert_task(task)
+                await self.conn.commit()
+            except BaseException:
+                await self.conn.rollback()
+                raise
+            return None
 
     async def get_next_task(self) -> QueuedTask | None:
         """Get the next pending task by priority and creation time.
@@ -481,6 +548,12 @@ class Repository:
                 json.dumps(entry.payload),
                 now,
             ),
+        )
+
+        # Keep any review dedupe claim pointing at the live task
+        await self.conn.execute(
+            "UPDATE review_dedupe SET task_id = ? WHERE task_id = ?",
+            (new_task_id, entry.original_task_id),
         )
 
         # Remove from DLQ
