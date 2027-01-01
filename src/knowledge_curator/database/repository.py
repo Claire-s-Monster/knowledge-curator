@@ -80,6 +80,13 @@ CREATE TABLE IF NOT EXISTS cost_log (
     UNIQUE(date, model)
 );
 
+-- Dedupe keys for staged-learning reviews
+CREATE TABLE IF NOT EXISTS review_dedupe (
+    dedupe_key TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
 -- Indexes for efficient queries
 CREATE INDEX IF NOT EXISTS idx_task_status ON task_queue(status);
 CREATE INDEX IF NOT EXISTS idx_task_priority ON task_queue(priority, created_at);
@@ -169,6 +176,32 @@ class Repository:
             ),
         )
         await self.conn.commit()
+
+    async def claim_review_key(self, dedupe_key: str, task_id: str) -> str | None:
+        """Atomically claim a review dedupe key.
+
+        Args:
+            dedupe_key: Key identifying the learning being reviewed.
+            task_id: Task ID to associate with the key.
+
+        Returns:
+            None if the key was newly claimed, else the existing task ID.
+        """
+        cursor = await self.conn.execute(
+            "INSERT OR IGNORE INTO review_dedupe (dedupe_key, task_id) VALUES (?, ?)",
+            (dedupe_key, task_id),
+        )
+        inserted = cursor.rowcount == 1
+        if not inserted:
+            cursor = await self.conn.execute(
+                "SELECT task_id FROM review_dedupe WHERE dedupe_key = ?",
+                (dedupe_key,),
+            )
+            row = await cursor.fetchone()
+            await self.conn.commit()
+            return row["task_id"] if row else None
+        await self.conn.commit()
+        return None
 
     async def get_next_task(self) -> QueuedTask | None:
         """Get the next pending task by priority and creation time.

@@ -70,6 +70,7 @@ class TaskQueue:
         task_type: TaskType,
         payload: dict[str, Any],
         priority: TaskPriority = TaskPriority.NORMAL,
+        task_id: str | None = None,
     ) -> str:
         """Create and enqueue a new task.
 
@@ -77,11 +78,12 @@ class TaskQueue:
             task_type: Type of task.
             payload: Task-specific data.
             priority: Task priority level.
+            task_id: Explicit task ID (generated when omitted).
 
         Returns:
             Task ID.
         """
-        task_id = str(uuid.uuid4())
+        task_id = task_id or str(uuid.uuid4())
 
         task = QueuedTask(
             id=task_id,
@@ -98,6 +100,14 @@ class TaskQueue:
         )
 
         return task_id
+
+    async def claim_review_key(self, dedupe_key: str, task_id: str) -> str | None:
+        """Claim a review dedupe key.
+
+        Returns:
+            None if newly claimed, else the existing task ID.
+        """
+        return await self.repo.claim_review_key(dedupe_key, task_id)
 
     async def process_next(self) -> bool:
         """Process the next task in the queue.

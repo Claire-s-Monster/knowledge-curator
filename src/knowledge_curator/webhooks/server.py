@@ -195,11 +195,11 @@ class WebhookServer:
             )
 
             # Handle the event
-            task_id = await self.handlers.handle_event(event)
+            result = await self.handlers.handle_event(event)
 
             return WebhookResponse(
-                status="accepted",
-                task_id=task_id,
+                status="duplicate" if result.duplicate else "accepted",
+                task_id=result.task_id,
             )
 
         except ValidationError as e:

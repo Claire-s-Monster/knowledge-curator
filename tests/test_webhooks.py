@@ -12,7 +12,7 @@ from knowledge_curator.config import Settings
 from knowledge_curator.core.models import TaskPriority, TaskType
 from knowledge_curator.core.queue import TaskQueue
 from knowledge_curator.database.repository import Repository
-from knowledge_curator.webhooks.handlers import WebhookHandlers
+from knowledge_curator.webhooks.handlers import HandleResult, WebhookHandlers
 from knowledge_curator.webhooks.models import WebhookEvent, WebhookEventType
 from knowledge_curator.webhooks.server import WebhookServer
 
@@ -57,7 +57,7 @@ class TestWebhookHandlers:
             webhook_id="wh-001",
         )
 
-        task_id = await webhook_handlers.handle_event(event)
+        task_id = (await webhook_handlers.handle_event(event)).task_id
 
         assert task_id is not None
         task = await task_queue.repo.get_task(task_id)
@@ -85,7 +85,7 @@ class TestWebhookHandlers:
             webhook_id="wh-002",
         )
 
-        task_id = await webhook_handlers.handle_event(event)
+        task_id = (await webhook_handlers.handle_event(event)).task_id
 
         assert task_id is not None
         task = await task_queue.repo.get_task(task_id)
@@ -112,7 +112,7 @@ class TestWebhookHandlers:
             webhook_id="wh-003",
         )
 
-        task_id = await webhook_handlers.handle_event(event)
+        task_id = (await webhook_handlers.handle_event(event)).task_id
 
         assert task_id is not None
         task = await task_queue.repo.get_task(task_id)
@@ -138,8 +138,9 @@ class TestWebhookHandlers:
             webhook_id="wh-004",
         )
 
-        task_id = await webhook_handlers.handle_event(event)
+        task_id = (await webhook_handlers.handle_event(event)).task_id
 
+        assert task_id is not None
         task = await task_queue.repo.get_task(task_id)
         assert task is not None
         assert task.priority == TaskPriority.CRITICAL
@@ -214,7 +215,9 @@ class TestWebhookServer:
         with TestClient(server.app) as client:
             # Patch handlers after lifespan starts
             server.handlers = MagicMock()
-            server.handlers.handle_event = AsyncMock(return_value="task-456")
+            server.handlers.handle_event = AsyncMock(
+                return_value=HandleResult(task_id="task-456")
+            )
 
             response = client.post(
                 "/webhooks/curator",

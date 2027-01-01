@@ -3,6 +3,9 @@
 Maps webhook events to task queue operations.
 """
 
+import uuid
+from dataclasses import dataclass
+
 from loguru import logger
 
 from knowledge_curator.core.models import TaskPriority, TaskType
@@ -16,6 +19,26 @@ from knowledge_curator.webhooks.models import (
 )
 
 
+@dataclass(frozen=True)
+class HandleResult:
+    """Outcome of handling a webhook event."""
+
+    task_id: str | None
+    duplicate: bool = False
+
+
+def review_dedupe_key(payload: StagedLearningPayload) -> str:
+    """Build the dedupe key for a staged learning.
+
+    Uses the stable original learning id (content["id"]) when present, else
+    falls back to the staged entry_id. Namespaced by source.
+    """
+    content_id = payload.content.get("id")
+    if isinstance(content_id, str) and content_id:
+        return f"{payload.source}:learning:{content_id}"
+    return f"{payload.source}:entry:{payload.entry_id}"
+
+
 class WebhookHandlers:
     """Handles webhook events by creating appropriate tasks."""
 
@@ -27,14 +50,14 @@ class WebhookHandlers:
         """
         self.task_queue = task_queue
 
-    async def handle_event(self, event: WebhookEvent) -> str:
+    async def handle_event(self, event: WebhookEvent) -> HandleResult:
         """Route event to appropriate handler.
 
         Args:
             event: Webhook event to handle.
 
         Returns:
-            Task ID of created task.
+            HandleResult with the task ID (existing task for duplicates).
 
         Raises:
             ValueError: If event type is unknown.
@@ -51,16 +74,21 @@ class WebhookHandlers:
 
         return await handler(event)
 
-    async def _handle_learning_staged(self, event: WebhookEvent) -> str:
+    async def _handle_learning_staged(self, event: WebhookEvent) -> HandleResult:
         """Handle learning.staged events.
 
-        Creates a review_staged_entry task with HIGH priority.
+        Creates a review_staged_entry task with HIGH priority, unless the same
+        learning was already claimed (see review_dedupe_key), in which case no
+        task is created and the existing task ID is returned as a duplicate.
+
+        Limitation: if enqueue fails after the key is claimed, the key stays
+        claimed and a later re-stage is ignored. DLQ retry is the recovery path.
 
         Args:
             event: Webhook event.
 
         Returns:
-            Task ID.
+            HandleResult with task ID and duplicate flag.
         """
         payload = StagedLearningPayload.model_validate(event.payload)
 
@@ -69,7 +97,17 @@ class WebhookHandlers:
             f"source={payload.source}"
         )
 
+        key = review_dedupe_key(payload)
+        new_id = str(uuid.uuid4())
+        existing = await self.task_queue.claim_review_key(key, new_id)
+        if existing is not None:
+            logger.info(
+                f"Duplicate learning.staged for {key}; existing task {existing}"
+            )
+            return HandleResult(task_id=existing, duplicate=True)
+
         task_id = await self.task_queue.enqueue(
+            task_id=new_id,
             task_type=TaskType.REVIEW_STAGED,
             payload={
                 "entry_id": payload.entry_id,
@@ -82,9 +120,9 @@ class WebhookHandlers:
             priority=TaskPriority.HIGH,
         )
 
-        return task_id
+        return HandleResult(task_id=task_id)
 
-    async def _handle_outcome_reported(self, event: WebhookEvent) -> str:
+    async def _handle_outcome_reported(self, event: WebhookEvent) -> HandleResult:
         """Handle outcome.reported events.
 
         Creates a process_feedback task with NORMAL priority.
@@ -115,9 +153,9 @@ class WebhookHandlers:
             priority=TaskPriority.NORMAL,
         )
 
-        return task_id
+        return HandleResult(task_id=task_id)
 
-    async def _handle_curation_requested(self, event: WebhookEvent) -> str:
+    async def _handle_curation_requested(self, event: WebhookEvent) -> HandleResult:
         """Handle curation.requested events (manual review).
 
         Creates a manual_review task with priority based on request.
@@ -155,4 +193,4 @@ class WebhookHandlers:
             priority=priority,
         )
 
-        return task_id
+        return HandleResult(task_id=task_id)
