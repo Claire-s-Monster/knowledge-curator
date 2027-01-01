@@ -3,6 +3,7 @@
 Maps webhook events to task queue operations.
 """
 
+import asyncio
 from dataclasses import dataclass
 
 from loguru import logger
@@ -19,6 +20,10 @@ from knowledge_curator.webhooks.models import (
     WebhookEvent,
     WebhookEventType,
 )
+
+REJECT_NOTIFY_ATTEMPTS = 3
+REJECT_NOTIFY_BACKOFF_SECONDS = 0.2
+DUPLICATE_REJECT_FAILED_EVENT = "duplicate_reject_notify_failed"
 
 
 @dataclass(frozen=True)
@@ -141,10 +146,17 @@ class WebhookHandlers:
         webhook.
         """
         try:
-            original = await self.task_queue.repo.get_task(existing_task_id)
+            repo = self.task_queue.repo
+            original = await repo.get_task(existing_task_id)
+            original_payload = original.payload if original is not None else None
+            if original_payload is None:
+                # A review moved to the DLQ no longer has a queue row; its own
+                # redelivery must not be rejected while it awaits retry.
+                dlq_entry = await repo.get_dlq_entry_for_task(existing_task_id)
+                original_payload = dlq_entry.payload if dlq_entry else None
             original_entry_id = (
-                str(original.payload.get("entry_id", "unknown"))
-                if original is not None
+                str(original_payload.get("entry_id", "unknown"))
+                if original_payload is not None
                 else "unknown"
             )
             if original_entry_id.strip() == payload.entry_id.strip():
@@ -158,25 +170,43 @@ class WebhookHandlers:
                 return
 
             content_id = payload.content.get("id")
-            ok = await self.bridge_client.notify_decision(
-                CurationDecision(
-                    entry_id=payload.entry_id,
-                    decision="reject",
-                    reason=(
-                        f"duplicate of staged entry {original_entry_id} "
-                        f"(learning {content_id})"
-                    ),
-                    confidence=1.0,
-                )
+            decision = CurationDecision(
+                entry_id=payload.entry_id,
+                decision="reject",
+                reason=(
+                    f"duplicate of staged entry {original_entry_id} "
+                    f"(learning {content_id})"
+                ),
+                confidence=1.0,
             )
-            if not ok:
+            if not await self._notify_with_retry(self.bridge_client, decision):
                 logger.warning(
-                    f"Bridge rejected/failed duplicate notice for {payload.entry_id}"
+                    f"{DUPLICATE_REJECT_FAILED_EVENT}: entry {payload.entry_id} "
+                    f"left pending at bridge after {REJECT_NOTIFY_ATTEMPTS} attempts"
                 )
         except Exception as e:
             logger.warning(
-                f"Failed to notify duplicate for entry {payload.entry_id}: {e}"
+                f"{DUPLICATE_REJECT_FAILED_EVENT}: entry {payload.entry_id}: {e}"
             )
+
+    @staticmethod
+    async def _notify_with_retry(
+        client: KnowledgeBridgeClient, decision: CurationDecision
+    ) -> bool:
+        """Send a decision, retrying a bounded number of times with backoff.
+
+        Returns True on success, False when every attempt failed or returned
+        a falsy result. Never raises except for cancellation.
+        """
+        for attempt in range(1, REJECT_NOTIFY_ATTEMPTS + 1):
+            try:
+                if await client.notify_decision(decision):
+                    return True
+            except Exception as e:
+                logger.debug(f"Reject notice attempt {attempt} raised: {e}")
+            if attempt < REJECT_NOTIFY_ATTEMPTS:
+                await asyncio.sleep(REJECT_NOTIFY_BACKOFF_SECONDS * attempt)
+        return False
 
     async def _handle_outcome_reported(self, event: WebhookEvent) -> HandleResult:
         """Handle outcome.reported events.

@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from loguru import logger
 
 from knowledge_curator.config import Settings
 from knowledge_curator.core.models import (
@@ -19,6 +21,8 @@ from knowledge_curator.core.models import (
 from knowledge_curator.core.queue import TaskQueue
 from knowledge_curator.database.repository import Repository
 from knowledge_curator.webhooks.handlers import (
+    DUPLICATE_REJECT_FAILED_EVENT,
+    REJECT_NOTIFY_ATTEMPTS,
     HandleResult,
     WebhookHandlers,
     review_dedupe_key,
@@ -204,7 +208,7 @@ class TestEnqueueReviewIfNew:
         repo: Repository,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async def boom(task: QueuedTask) -> None:
+        async def boom(task: QueuedTask, dedupe_key: str | None = None) -> int:
             raise RuntimeError("insert failed")
 
         with monkeypatch.context() as patch:
@@ -221,8 +225,74 @@ class TestEnqueueReviewIfNew:
         assert len(await _claim_rows(repo)) == 1
 
 
+    @pytest.mark.asyncio
+    async def test_dedupe_failure_keeps_other_callers_pending_write(
+        self, repo: Repository
+    ) -> None:
+        # Another caller has an uncommitted write on the shared connection.
+        await repo.conn.execute(
+            "INSERT INTO cost_log "
+            "(date, model, tokens_input, tokens_output, estimated_cost_usd, "
+            "task_count) VALUES ('2026-01-01', 'm', 1, 1, 0.1, 1)"
+        )
+        await repo.enqueue_task(_task("clash"))  # commits the write above
+
+        await repo.conn.execute(
+            "INSERT INTO cost_log "
+            "(date, model, tokens_input, tokens_output, estimated_cost_usd, "
+            "task_count) VALUES ('2026-01-02', 'm', 1, 1, 0.1, 1)"
+        )
+        # Primary-key clash makes the claim+task statement fail.
+        with pytest.raises(sqlite3.IntegrityError):
+            await repo.enqueue_review_if_new("k", _task("clash"))
+        await repo.conn.commit()
+
+        cursor = await repo.conn.execute("SELECT COUNT(*) FROM cost_log")
+        row = await cursor.fetchone()
+        assert row[0] == 2
+        assert await _claim_rows(repo) == {}
+
+    @pytest.mark.asyncio
+    async def test_cancel_mid_claim_leaves_no_orphan_claim(
+        self, repo: Repository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real_commit = repo.conn.commit
+        reached = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_commit() -> None:
+            reached.set()
+            await release.wait()
+            await real_commit()
+
+        monkeypatch.setattr(repo.conn, "commit", slow_commit)
+        caller = asyncio.create_task(repo.enqueue_review_if_new("k", _task("task-1")))
+        await reached.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        monkeypatch.undo()
+
+        # A later commit by another caller persists claim and task together.
+        await repo.enqueue_task(_task("other", entry_id="e-9"))
+        claims = await _claim_rows(repo)
+        for task_id in claims.values():
+            assert await repo.get_task(task_id) is not None
+        assert await repo.enqueue_review_if_new("k", _task("task-2")) in (
+            "task-1",
+            None,
+        )
+        assert len(await _claim_rows(repo)) == 1
+
+
 class TestDuplicateNotification:
     """Re-staged duplicates get a rejection at the bridge."""
+
+    @pytest.fixture(autouse=True)
+    def no_backoff(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            "knowledge_curator.webhooks.handlers.REJECT_NOTIFY_BACKOFF_SECONDS", 0
+        )
 
     @pytest.fixture
     def bridge(self) -> AsyncMock:
@@ -270,7 +340,56 @@ class TestDuplicateNotification:
         second = await notifying.handle_event(_event("e-2", {"id": "learn_1"}))
 
         assert second.duplicate is True
-        bridge.notify_decision.assert_awaited_once()
+        assert bridge.notify_decision.await_count == REJECT_NOTIFY_ATTEMPTS
+
+    @pytest.mark.asyncio
+    async def test_reject_retried_until_success(
+        self, notifying: WebhookHandlers, bridge: AsyncMock
+    ) -> None:
+        bridge.notify_decision.side_effect = [False, RuntimeError("x"), True]
+        await notifying.handle_event(_event("e-1", {"id": "learn_1"}))
+        second = await notifying.handle_event(_event("e-2", {"id": "learn_1"}))
+
+        assert second.duplicate is True
+        assert bridge.notify_decision.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_reject_exhausted_logs_stable_event(
+        self, notifying: WebhookHandlers, bridge: AsyncMock
+    ) -> None:
+        bridge.notify_decision.return_value = False
+        messages: list[str] = []
+        sink_id = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+        try:
+            await notifying.handle_event(_event("e-1", {"id": "learn_1"}))
+            second = await notifying.handle_event(_event("e-2", {"id": "learn_1"}))
+        finally:
+            logger.remove(sink_id)
+
+        assert second.duplicate is True
+        assert bridge.notify_decision.await_count == REJECT_NOTIFY_ATTEMPTS
+        assert any(DUPLICATE_REJECT_FAILED_EVENT in m for m in messages)
+
+    @pytest.mark.asyncio
+    async def test_dlq_original_redelivery_not_rejected(
+        self,
+        notifying: WebhookHandlers,
+        repo: Repository,
+        bridge: AsyncMock,
+    ) -> None:
+        first = await notifying.handle_event(_event("e-1", {"id": "learn_1"}))
+        task = await repo.get_task(first.task_id)
+        assert task is not None
+        await repo.move_to_dlq(task, "boom")
+
+        same = await notifying.handle_event(_event("e-1", {"id": "learn_1"}))
+        assert same.duplicate is True
+        bridge.notify_decision.assert_not_awaited()
+
+        other = await notifying.handle_event(_event("e-2", {"id": "learn_1"}))
+        assert other.duplicate is True
+        decision = bridge.notify_decision.await_args.args[0]
+        assert "duplicate of staged entry e-1" in decision.reason
 
     @pytest.mark.asyncio
     async def test_missing_original_task_reports_unknown(
@@ -316,6 +435,23 @@ class TestDlqRetryKeepsClaim:
         again = await handlers.handle_event(_event("e-2", {"id": "learn_1"}))
         assert again == HandleResult(task_id=new_id, duplicate=True)
 
+    @pytest.mark.asyncio
+    async def test_retry_of_unclaimed_preupgrade_review_creates_claim(
+        self, repo: Repository
+    ) -> None:
+        old = _task("old-1", entry_id="e-1", source="Src")
+        await repo.enqueue_task(old)
+        assert await _claim_rows(repo) == {}
+        await repo.move_to_dlq(old, "boom")
+        entries = await repo.get_dlq_entries()
+
+        new_id = await repo.retry_from_dlq(entries[0].id)
+
+        assert list((await _claim_rows(repo)).values()) == [new_id]
+        assert await repo.enqueue_review_if_new(
+            json.dumps(["src", "learning", "learn_1"]), _task("task-x")
+        ) == new_id
+
 
 class TestBackfill:
     """Schema init claims keys for pre-existing live review tasks."""
@@ -336,6 +472,18 @@ class TestBackfill:
         assert await _claim_rows(repo) == {
             json.dumps(["src", "learning", "learn_1"]): "old-1"
         }
+
+    @pytest.mark.asyncio
+    async def test_processing_review_task_is_not_claimed(
+        self, repo: Repository
+    ) -> None:
+        stranded = _task("old-3", entry_id="e-3")
+        stranded.status = TaskStatus.PROCESSING
+        await repo.enqueue_task(stranded)
+
+        await repo._init_schema()
+
+        assert await _claim_rows(repo) == {}
 
 
 class TestKeyNormalisation:

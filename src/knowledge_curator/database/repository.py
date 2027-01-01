@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS task_queue (
     started_at TIMESTAMP,
     completed_at TIMESTAMP,
     retry_count INTEGER DEFAULT 0,
-    error_message TEXT
+    error_message TEXT,
+    dedupe_key TEXT
 );
 
 -- Dead letter queue for failed tasks
@@ -99,6 +100,19 @@ CREATE INDEX IF NOT EXISTS idx_cost_date ON cost_log(date);
 """
 
 
+# Created after the dedupe_key column migration. A task inserted with a
+# dedupe_key claims it in the same statement: a key conflict aborts only that
+# statement, so no transaction-level rollback is ever needed.
+CLAIM_TRIGGER_SQL = """
+CREATE TRIGGER IF NOT EXISTS trg_task_claims_review_dedupe
+AFTER INSERT ON task_queue
+WHEN NEW.dedupe_key IS NOT NULL
+BEGIN
+    INSERT INTO review_dedupe (dedupe_key, task_id)
+    VALUES (NEW.dedupe_key, NEW.id);
+END;
+"""
+
 DEFAULT_REVIEW_SOURCE = "session-intelligence"
 
 
@@ -120,6 +134,24 @@ def build_review_key(source: object, content: dict[str, Any], entry_id: object) 
             return json.dumps([src, "learning", learning_id])
     entry = str(entry_id).strip() if entry_id is not None else ""
     return json.dumps([src, "entry", entry])
+
+
+def review_key_from_payload(raw_payload: object) -> str | None:
+    """Build the review key from a stored task payload (JSON text or dict)."""
+    payload = raw_payload
+    if isinstance(raw_payload, str):
+        try:
+            payload = json.loads(raw_payload)
+        except ValueError:
+            return None
+    if not isinstance(payload, dict):
+        return None
+    content = payload.get("content")
+    return build_review_key(
+        payload.get("source"),
+        content if isinstance(content, dict) else {},
+        payload.get("entry_id"),
+    )
 
 
 class Repository:
@@ -166,30 +198,33 @@ class Repository:
                 (SCHEMA_VERSION,),
             )
 
+        cursor = await self._connection.execute("PRAGMA table_info(task_queue)")
+        columns = {col["name"] for col in await cursor.fetchall()}
+        if "dedupe_key" not in columns:
+            await self._connection.execute(
+                "ALTER TABLE task_queue ADD COLUMN dedupe_key TEXT"
+            )
+        await self._connection.execute(CLAIM_TRIGGER_SQL)
+
         await self._backfill_review_dedupe()
         await self._connection.commit()
 
     async def _backfill_review_dedupe(self) -> None:
-        """Claim dedupe keys for live review tasks (idempotent upgrade step)."""
+        """Claim dedupe keys for pending review tasks (idempotent upgrade step).
+
+        Only 'pending' rows are claimed: rows stranded in 'processing' by a
+        restart are never picked up again, so they must not block redeliveries.
+        """
         cursor = await self.conn.execute(
             "SELECT id, payload FROM task_queue "
-            "WHERE task_type = ? AND status IN ('pending', 'processing') "
+            "WHERE task_type = ? AND status = 'pending' "
             "ORDER BY created_at ASC",
             (TaskType.REVIEW_STAGED.value,),
         )
         for row in await cursor.fetchall():
-            try:
-                payload = json.loads(row["payload"])
-            except (TypeError, ValueError):
+            key = review_key_from_payload(row["payload"])
+            if key is None:
                 continue
-            if not isinstance(payload, dict):
-                continue
-            content = payload.get("content")
-            key = build_review_key(
-                payload.get("source"),
-                content if isinstance(content, dict) else {},
-                payload.get("entry_id"),
-            )
             await self.conn.execute(
                 "INSERT OR IGNORE INTO review_dedupe (dedupe_key, task_id) "
                 "VALUES (?, ?)",
@@ -216,13 +251,26 @@ class Repository:
         await self._insert_task(task)
         await self.conn.commit()
 
-    async def _insert_task(self, task: QueuedTask) -> None:
-        """Insert a task row without committing."""
-        await self.conn.execute(
+    async def _insert_task(
+        self, task: QueuedTask, dedupe_key: str | None = None
+    ) -> int:
+        """Insert a task row without committing.
+
+        When dedupe_key is given, the row is inserted only if the key is not
+        yet claimed, and the claim is written by a trigger in the same
+        statement (atomic, so no rollback is needed on the shared connection).
+
+        Returns:
+            Number of rows inserted (0 when the key was already claimed).
+        """
+        cursor = await self.conn.execute(
             """
             INSERT INTO task_queue
-                (id, task_type, priority, payload, status, created_at, retry_count)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (id, task_type, priority, payload, status, created_at,
+                 retry_count, dedupe_key)
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE ? IS NULL
+               OR NOT EXISTS (SELECT 1 FROM review_dedupe WHERE dedupe_key = ?)
             """,
             (
                 task.id,
@@ -232,13 +280,22 @@ class Repository:
                 task.status.value,
                 task.created_at.isoformat(),
                 task.retry_count,
+                dedupe_key,
+                dedupe_key,
+                dedupe_key,
             ),
         )
+        return cursor.rowcount
 
     async def enqueue_review_if_new(
         self, dedupe_key: str, task: QueuedTask
     ) -> str | None:
-        """Claim a review dedupe key and enqueue its task in one transaction.
+        """Atomically claim a review dedupe key and enqueue its task.
+
+        The claim and the task are written by one SQL statement, so there is
+        no multi-statement transaction on the shared connection and nothing to
+        roll back (a cancel can never strand an orphan claim, and other
+        callers' uncommitted work is never discarded).
 
         Args:
             dedupe_key: Key identifying the learning being reviewed.
@@ -249,26 +306,26 @@ class Repository:
             existing task ID (nothing written or committed).
         """
         async with self._review_lock:
-            cursor = await self.conn.execute(
-                "INSERT OR IGNORE INTO review_dedupe (dedupe_key, task_id) "
-                "VALUES (?, ?)",
-                (dedupe_key, task.id),
-            )
-            if cursor.rowcount != 1:
-                cursor = await self.conn.execute(
-                    "SELECT task_id FROM review_dedupe WHERE dedupe_key = ?",
-                    (dedupe_key,),
-                )
-                row = await cursor.fetchone()
-                return row["task_id"] if row else None
-
-            try:
-                await self._insert_task(task)
+            if await self._insert_task(task, dedupe_key) == 1:
                 await self.conn.commit()
-            except BaseException:
-                await self.conn.rollback()
-                raise
-            return None
+                return None
+
+            cursor = await self.conn.execute(
+                "SELECT task_id FROM review_dedupe WHERE dedupe_key = ?",
+                (dedupe_key,),
+            )
+            row = await cursor.fetchone()
+            return row["task_id"] if row else None
+
+    async def get_dlq_entry_for_task(self, task_id: str) -> DeadLetterEntry | None:
+        """Get the DLQ entry whose original task ID is task_id, if any."""
+        cursor = await self.conn.execute(
+            "SELECT * FROM dead_letter_queue WHERE original_task_id = ? "
+            "ORDER BY failed_at DESC LIMIT 1",
+            (task_id,),
+        )
+        row = await cursor.fetchone()
+        return self._row_to_dlq_entry(row) if row else None
 
     async def get_next_task(self) -> QueuedTask | None:
         """Get the next pending task by priority and creation time.
@@ -550,11 +607,20 @@ class Repository:
             ),
         )
 
-        # Keep any review dedupe claim pointing at the live task
+        # Keep any review dedupe claim pointing at the live task, and create
+        # one for pre-upgrade reviews that never had a claim.
         await self.conn.execute(
             "UPDATE review_dedupe SET task_id = ? WHERE task_id = ?",
             (new_task_id, entry.original_task_id),
         )
+        if entry.task_type == TaskType.REVIEW_STAGED:
+            key = review_key_from_payload(entry.payload)
+            if key is not None:
+                await self.conn.execute(
+                    "INSERT OR IGNORE INTO review_dedupe (dedupe_key, task_id) "
+                    "VALUES (?, ?)",
+                    (key, new_task_id),
+                )
 
         # Remove from DLQ
         await self.conn.execute(
