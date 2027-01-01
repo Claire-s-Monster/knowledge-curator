@@ -25,6 +25,9 @@ class TaskStatus(StrEnum):
 
     PENDING = "pending"
     PROCESSING = "processing"
+    # A review whose store action succeeded and whose bridge notification is
+    # queued; it completes when that notify_decision task completes.
+    AWAITING_DELIVERY = "awaiting_delivery"
     COMPLETED = "completed"
     FAILED = "failed"
 

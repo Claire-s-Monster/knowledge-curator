@@ -24,12 +24,23 @@ from knowledge_curator.clients import (
 )
 from knowledge_curator.config import Settings
 from knowledge_curator.core.models import DecisionType, ReviewDecision
+from knowledge_curator.core.store_actions import (
+    MERGE,
+    PROMOTE,
+    merge_action,
+    operation_marker,
+    promote_action,
+)
 from knowledge_curator.llm.client import CuratorLLMClient, LLMUsage
 from knowledge_curator.llm.prompts import REVIEW_SYSTEM_PROMPT, format_review_prompt
 from knowledge_curator.tasks.notify import notify_payload
 
 if TYPE_CHECKING:
-    from knowledge_curator.database.repository import Repository, StoredDecision
+    from knowledge_curator.database.repository import (
+        Fence,
+        Repository,
+        StoredDecision,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +50,9 @@ class ReviewPayload(BaseModel):
 
     entry_id: str = Field(description="Staged entry ID to review")
     priority: int = Field(default=1, description="Task priority")
+    revision: int = Field(
+        default=1, ge=1, description="Staging revision the review decides"
+    )
 
 
 class LLMReviewResponse(BaseModel):
@@ -69,31 +83,38 @@ async def review_staged_entry(
     payload: ReviewPayload,
     context: ReviewContext,
     task_id: str | None = None,
+    fence: Fence | None = None,
 ) -> ReviewDecision:
     """Review a staged entry and make a curation decision.
 
     This is the main entry point for the review task, called by the
-    task queue processor.
+    task queue processor. With a repository and task id the decision is
+    persisted with its frozen store-action inputs, the action is applied,
+    and only then is the bridge notification queued (finalize); the review
+    task then awaits that delivery. Any failure before finalize retries or
+    dead-letters the review with no deliverable notification.
 
     Args:
-        payload: Task payload with entry_id.
+        payload: Task payload with entry_id and revision.
         context: Execution context with clients.
-        task_id: Optional queued task ID, used to persist the decision to
-            the audit decision log (no-op if not provided).
+        task_id: Queued task ID; enables the persisted decision path.
+        fence: Worker lease fencing the persisted writes (None: unfenced).
 
     Returns:
         ReviewDecision with the decision and metadata.
 
     Raises:
         ValueError: If entry not found or LLM response invalid.
+        RuntimeError: The store action or the direct notify failed.
     """
     entry_id = payload.entry_id
-    logger.info(f"Starting review for entry {entry_id}")
+    revision = payload.revision
+    logger.info(f"Starting review for entry {entry_id} (revision {revision})")
 
     # A recovered or retried review resumes from its persisted decision.
-    stored = await _stored_decision(entry_id, context, task_id)
-    if stored is not None:
-        return await _resume_review(stored, context)
+    stored = await _stored_decision(entry_id, revision, context, task_id)
+    if stored is not None and task_id is not None:
+        return await _resume_review(stored, context, task_id, fence)
 
     # Step 1: Fetch entry from knowledge-bridge
     entry = await context.bridge_client.get_staged_entry(entry_id)
@@ -116,92 +137,112 @@ async def review_staged_entry(
         decision = _build_decision(entry, llm_response, similar_entries, context, usage)
         merge_with = llm_response.merge_with
 
-    # Step 6: Persist the decision with its notify task (or notify directly)
+    action = _store_action(entry, revision, decision, merge_with)
+
+    # Step 6: Persist the decision and its frozen action inputs, then apply
+    # and finalize (delivery becomes eligible only after the action).
     if context.repository is not None and task_id is not None:
         stored = await context.repository.record_review_decision(
             task_id,
             decision.model_dump(mode="json"),
-            notify_payload(_curation_decision(entry_id, decision)),
+            notify_payload(_curation_decision(entry_id, decision), revision),
             merge_with,
+            revision=revision,
+            action=action,
+            fence=fence,
         )
-        decision = ReviewDecision.model_validate(stored.review)
-        merge_with = stored.merge_with
-    else:
-        await _notify_decision(entry_id, decision, context)
+        return await _resume_review(stored, context, task_id, fence)
 
-    # Step 7: Execute decision (promote to knowledge-store if needed)
-    await _apply_decision(entry, decision, merge_with, context)
-    await _mark_applied(entry_id, context, task_id)
-
+    # No repository: apply first, then notify directly.
+    await _apply_action(action, context)
+    await _notify_decision(entry_id, decision, context, revision)
     logger.info(
         f"Completed review for {entry_id}: {decision.decision} "
         f"(confidence: {decision.confidence:.2f})"
     )
-
     return decision
 
 
 async def _stored_decision(
-    entry_id: str, context: ReviewContext, task_id: str | None
+    entry_id: str, revision: int, context: ReviewContext, task_id: str | None
 ) -> StoredDecision | None:
     if context.repository is None or task_id is None:
         return None
-    return await context.repository.get_review_decision(entry_id)
+    return await context.repository.get_review_decision(entry_id, revision)
 
 
 async def _resume_review(
-    stored: StoredDecision, context: ReviewContext
+    stored: StoredDecision,
+    context: ReviewContext,
+    task_id: str,
+    fence: Fence | None,
 ) -> ReviewDecision:
-    """Finish a review from its persisted decision without re-running the LLM.
+    """Apply a persisted decision's action, then finalize its delivery.
 
-    The decision and its notify task were committed together, so delivery
-    is already queued; only an unapplied knowledge-store action remains.
+    Never re-runs the LLM and never re-fetches the staged entry: the action
+    is applied from the inputs frozen with the decision. finalize (applied_at
+    plus the notify task) commits only after the action succeeded.
     """
     decision = ReviewDecision.model_validate(stored.review)
-    logger.info(
-        f"Resuming review of {stored.entry_id} from persisted decision "
-        f"{decision.decision} (no LLM re-run)"
+    if context.repository is None:
+        raise RuntimeError("resuming a persisted decision needs a repository")
+    store_ref = stored.store_ref
+    if not stored.applied:
+        store_ref = await _apply_action(stored.action, context)
+    await context.repository.finalize_review_decision(
+        stored.decision_id, task_id, store_ref, fence
     )
-    if not stored.applied and _needs_apply(decision, stored.merge_with):
-        entry = await context.bridge_client.get_staged_entry(stored.entry_id)
-        if entry is None:
-            raise ValueError(f"Entry not found: {stored.entry_id}")
-        await _apply_decision(entry, decision, stored.merge_with, context)
-    if context.repository is not None:
-        await context.repository.mark_decision_applied(stored.entry_id)
+    logger.info(
+        f"Review of {stored.entry_id} r{stored.revision} decided "
+        f"{decision.decision} (confidence: {decision.confidence:.2f}); "
+        "notification queued"
+    )
     return decision
 
 
-def _needs_apply(decision: ReviewDecision, merge_with: str | None) -> bool:
-    if decision.decision == DecisionType.PROMOTE:
-        return True
-    return (
-        decision.decision == DecisionType.MERGE
-        and bool(decision.merged_content)
-        and merge_with is not None
-    )
-
-
-async def _apply_decision(
+def _store_action(
     entry: StagedEntry,
+    revision: int,
     decision: ReviewDecision,
     merge_with: str | None,
-    context: ReviewContext,
-) -> None:
-    """Run the knowledge-store action of a promote or merge decision."""
-    if not _needs_apply(decision, merge_with):
-        return
+) -> dict[str, Any] | None:
+    """Freeze the knowledge-store action inputs of a decision (None: none)."""
     if decision.decision == DecisionType.PROMOTE:
-        await _promote_to_knowledge_store(entry, context)
-    elif decision.merged_content and merge_with is not None:
-        await _merge_with_existing(entry, merge_with, decision.merged_content, context)
+        return promote_action(
+            entry.id, revision, entry.content, entry.source, entry.source_id
+        )
+    if (
+        decision.decision == DecisionType.MERGE
+        and decision.merged_content
+        and merge_with is not None
+    ):
+        return merge_action(entry.id, merge_with, decision.merged_content)
+    return None
 
 
-async def _mark_applied(
-    entry_id: str, context: ReviewContext, task_id: str | None
-) -> None:
-    if context.repository is not None and task_id is not None:
-        await context.repository.mark_decision_applied(entry_id)
+async def _apply_action(
+    action: dict[str, Any] | None, context: ReviewContext
+) -> str | None:
+    """Run a frozen store action; raise unless it succeeded.
+
+    Returns:
+        The store entry the action created or updated (None: no action).
+
+    Raises:
+        RuntimeError: The store did not accept the write.
+        ValueError: The action cannot be applied (unknown or needs repair).
+    """
+    if action is None:
+        return None
+    kind = action.get("kind")
+    if kind == PROMOTE:
+        return await _promote_to_knowledge_store(action, context)
+    if kind == MERGE:
+        return await _merge_with_existing(action, context)
+    raise ValueError(
+        f"store action for {action.get('entry_id')} cannot be applied: "
+        f"{kind} {action.get('reason', '')}".rstrip()
+    )
 
 
 async def _search_similar(
@@ -429,6 +470,7 @@ async def _notify_decision(
     entry_id: str,
     decision: ReviewDecision,
     context: ReviewContext,
+    revision: int = 1,
 ) -> None:
     """Notify knowledge-bridge directly (no repository to persist into).
 
@@ -440,7 +482,7 @@ async def _notify_decision(
             must not be reported complete.
     """
     curation_decision = _curation_decision(entry_id, decision)
-    key = notify_payload(curation_decision)["delivery_key"]
+    key = notify_payload(curation_decision, revision)["delivery_key"]
     try:
         success = await context.bridge_client.notify_decision(
             curation_decision, idempotency_key=key
@@ -453,116 +495,54 @@ async def _notify_decision(
 
 
 async def _promote_to_knowledge_store(
-    entry: StagedEntry,
-    context: ReviewContext,
-) -> str | None:
-    """Promote entry to knowledge-store.
+    action: dict[str, Any], context: ReviewContext
+) -> str:
+    """Promote a frozen snapshot to the knowledge store, at most once.
 
-    Args:
-        entry: Entry to promote.
-        context: Execution context.
+    The store has no idempotency key, so the promotion carries a stable
+    operation marker and is looked up before any create: a retry after a
+    crash between the store write and finalize finds the earlier entry.
 
-    Returns:
-        Pattern ID if successful, None otherwise.
+    Raises:
+        RuntimeError: The store did not accept the promotion.
     """
-    content = entry.content
-
-    # Build metadata for UCKN
-    metadata = {
-        "title": content.get("pattern", content.get("problem", "Unknown pattern")),
-        "description": content.get("solution", "")[:500],
-        "pattern_type": content.get("type", "debugging"),
-        "tags": content.get("tags", []),
-        "source": entry.source,
-        "source_id": entry.source_id,
-        "technology_stack": content.get("context", {}),
-    }
-
-    # Document is the full content
-    document = _build_document(content)
-
-    pattern_id = await context.knowledge_store_client.contribute_pattern(
-        document=document,
-        metadata=metadata,
-        project_id=content.get("project_id"),
+    entry_id = action["entry_id"]
+    store = context.knowledge_store_client
+    marker = operation_marker(action["operation_id"])
+    existing = await store.find_entry_by_source_session(marker)
+    if existing:
+        logger.info(f"Entry {entry_id} already promoted as {existing}; not re-created")
+        return existing
+    pattern_id = await store.contribute_pattern(
+        document=action["document"],
+        metadata=action["metadata"],
+        project_id=action.get("project_id"),
     )
-
-    if pattern_id:
-        logger.info(f"Promoted entry {entry.id} to knowledge-store as {pattern_id}")
-    else:
-        logger.warning(f"Failed to promote entry {entry.id} to knowledge-store")
-
+    if not pattern_id:
+        raise RuntimeError(f"Knowledge store did not accept promotion of {entry_id}")
+    logger.info(f"Promoted entry {entry_id} to knowledge-store as {pattern_id}")
     return pattern_id
 
 
-async def _merge_with_existing(
-    entry: StagedEntry,
-    merge_with_id: str,
-    merged_content: dict[str, Any],
-    context: ReviewContext,
-) -> bool:
-    """Merge entry content with existing knowledge-store entry.
+async def _merge_with_existing(action: dict[str, Any], context: ReviewContext) -> str:
+    """Merge a frozen document into its target entry (a replay is harmless).
 
-    Args:
-        entry: New entry with additional content.
-        merge_with_id: ID of existing entry to merge with.
-        merged_content: LLM-generated merged content.
-        context: Execution context.
-
-    Returns:
-        True if merge succeeded.
+    Raises:
+        RuntimeError: The target is missing or the store refused the update.
     """
-    # Get existing entry
-    existing = await context.knowledge_store_client.get_pattern(merge_with_id)
+    entry_id = action["entry_id"]
+    target_id = action["target_id"]
+    store = context.knowledge_store_client
+    existing = await store.get_pattern(target_id)
     if existing is None:
-        logger.warning(f"Merge target not found: {merge_with_id}")
-        return False
-
-    # Update with merged content
+        raise RuntimeError(f"Merge target {target_id} of {entry_id} not found")
     updates = {
-        "document": _build_document(merged_content),
-        "metadata": {
-            **existing.get("metadata", {}),
-            "merged_from": entry.id,
-        },
+        "document": action["document"],
+        "metadata": {**existing.get("metadata", {}), "merged_from": entry_id},
     }
-
-    success = await context.knowledge_store_client.update_pattern(
-        merge_with_id, updates
-    )
-    if success:
-        logger.info(f"Merged entry {entry.id} into {merge_with_id}")
-    else:
-        logger.warning(f"Failed to merge entry {entry.id} into {merge_with_id}")
-
-    return success
-
-
-def _build_document(content: dict[str, Any]) -> str:
-    """Build a document string from content dict.
-
-    Args:
-        content: Content dictionary.
-
-    Returns:
-        Formatted document string.
-    """
-    parts = []
-
-    if "pattern" in content:
-        parts.append(f"# Pattern\n{content['pattern']}")
-    if "problem" in content:
-        parts.append(f"# Problem\n{content['problem']}")
-    if "solution" in content:
-        parts.append(f"# Solution\n{content['solution']}")
-    if "context" in content:
-        ctx = content["context"]
-        if isinstance(ctx, dict):
-            ctx_str = "\n".join(f"- {k}: {v}" for k, v in ctx.items())
-            parts.append(f"# Context\n{ctx_str}")
-        else:
-            parts.append(f"# Context\n{ctx}")
-    if "tags" in content and content["tags"]:
-        parts.append(f"# Tags\n{', '.join(content['tags'])}")
-
-    return "\n\n".join(parts) if parts else str(content)
+    if not await store.update_pattern(target_id, updates):
+        raise RuntimeError(
+            f"Knowledge store refused merging {entry_id} into {target_id}"
+        )
+    logger.info(f"Merged entry {entry_id} into {target_id}")
+    return str(target_id)

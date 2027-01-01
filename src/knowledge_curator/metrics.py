@@ -214,7 +214,13 @@ class MetricsCollector:
             stats = await task_queue.get_stats()
             queue_stats = stats.get("queue", {})
 
-            for status in ("pending", "processing", "completed", "failed"):
+            for status in (
+                "pending",
+                "processing",
+                "awaiting_delivery",
+                "completed",
+                "failed",
+            ):
                 count = queue_stats.get(status, 0)
                 QUEUE_DEPTH.labels(status=status).set(count)
 

@@ -47,6 +47,7 @@ def mock_knowledge_store_client() -> MagicMock:
     client.contribute_pattern = AsyncMock(return_value="ks-123")
     client.get_pattern = AsyncMock(return_value=None)
     client.update_pattern = AsyncMock(return_value=True)
+    client.find_entry_by_source_session = AsyncMock(return_value=None)
     return client
 
 

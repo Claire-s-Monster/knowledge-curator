@@ -37,8 +37,37 @@ from knowledge_curator.core.models import (
 )
 
 # Schema version for migrations. 2: claim columns, legacy trigger drop,
-# claim entry_id backfill and review reconciliation (run once).
-SCHEMA_VERSION = 2
+# claim entry_id backfill and review reconciliation (run once). 3: decisions
+# keyed by revision with action snapshots, lease generation and host, and
+# reconciliation of legacy fallback notify tasks (see database.migrations).
+SCHEMA_VERSION = 3
+
+# One persisted curation decision per staged entry revision. The store
+# action inputs are frozen in `action`; the notify_decision task is created
+# only once that action has succeeded (same transaction as applied_at), so
+# notify_task_id stays NULL until then.
+REVIEW_DECISIONS_DDL = """
+CREATE TABLE IF NOT EXISTS review_decisions (
+    decision_id TEXT PRIMARY KEY,
+    entry_id TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    task_id TEXT NOT NULL,
+    review JSON NOT NULL,
+    merge_with TEXT,
+    action JSON,
+    notify_payload JSON NOT NULL,
+    notify_task_id TEXT,
+    store_ref TEXT,
+    applied_at TIMESTAMP,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (entry_id, revision)
+);
+"""
+
+REVIEW_DECISIONS_NOTIFY_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_review_decisions_notify "
+    "ON review_decisions(notify_task_id)"
+)
 
 SCHEMA_SQL = """
 -- Schema version tracking
@@ -106,25 +135,15 @@ CREATE TABLE IF NOT EXISTS review_dedupe (
     entry_id TEXT
 );
 
--- One persisted curation decision per staged entry. It is written in the
--- same transaction as its notify_decision task, so a recovered review
--- resumes from it instead of re-running the LLM.
-CREATE TABLE IF NOT EXISTS review_decisions (
-    entry_id TEXT PRIMARY KEY,
-    task_id TEXT NOT NULL,
-    review JSON NOT NULL,
-    merge_with TEXT,
-    notify_task_id TEXT NOT NULL,
-    applied_at TIMESTAMP,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
 -- Single-worker lease per database (owner id plus expiry, renewed by a
--- heartbeat). Only the holder may run or recover tasks.
+-- heartbeat). generation grows on every acquisition and fences writes;
+-- host records where the owner runs. Only the holder may run tasks.
 CREATE TABLE IF NOT EXISTS worker_lease (
     name TEXT PRIMARY KEY,
     owner TEXT NOT NULL,
-    expires_at REAL NOT NULL
+    expires_at REAL NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 0,
+    host TEXT NOT NULL DEFAULT ''
 );
 
 -- Indexes for efficient queries
@@ -135,6 +154,7 @@ CREATE INDEX IF NOT EXISTS idx_decision_entry ON decision_log(entry_id);
 CREATE INDEX IF NOT EXISTS idx_decision_task ON decision_log(task_id);
 CREATE INDEX IF NOT EXISTS idx_cost_date ON cost_log(date);
 """
+SCHEMA_SQL += REVIEW_DECISIONS_DDL + REVIEW_DECISIONS_NOTIFY_INDEX + ";\n"
 
 # Columns added after the first release: (table, column, DDL).
 COLUMN_MIGRATIONS = (
@@ -161,18 +181,31 @@ class Claim:
 
 @dataclass(frozen=True)
 class StoredDecision:
-    """The persisted curation decision of a staged entry."""
+    """The persisted curation decision of one staged entry revision."""
 
+    decision_id: str
     entry_id: str
+    revision: int
     task_id: str
     review: dict[str, Any]
     merge_with: str | None
-    notify_task_id: str
+    action: dict[str, Any] | None
+    notify_payload: dict[str, Any]
+    notify_task_id: str | None
+    store_ref: str | None
     applied: bool
 
 
+@dataclass(frozen=True)
+class Fence:
+    """A lease holder and the generation it acquired (fences its writes)."""
+
+    owner: str
+    generation: int
+
+
 class LeaseLostError(Exception):
-    """This worker does not hold the queue lease."""
+    """This worker does not hold the queue lease (or holds a stale one)."""
 
 
 class ClaimConflictError(Exception):
@@ -185,13 +218,29 @@ class ClaimConflictError(Exception):
         self.task_id = task_id
 
 
-def build_review_key(source: object, content: dict[str, Any], entry_id: object) -> str:
-    """Build the review dedupe key for a staged learning.
+def normalise_revision(raw: object) -> int:
+    """A staging revision: a positive non-bool int, else 1."""
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+        return raw
+    return 1
+
+
+def _with_revision(parts: list[object], revision: int) -> str:
+    # Revision 1 keeps the pre-revision key format, so existing claims match.
+    return json.dumps(parts if revision <= 1 else [*parts, revision])
+
+
+def build_review_key(
+    source: object, content: dict[str, Any], entry_id: object, revision: int = 1
+) -> str:
+    """Build the review dedupe key for a staged learning revision.
 
     Source is stripped, lowercased and defaults to session-intelligence. The
     stable original learning id (content["id"], str or non-bool int, stripped)
-    is preferred; otherwise the stripped staged entry_id is used. The key is a
-    JSON array, so delimiter characters in any part cannot cause collisions.
+    is preferred; otherwise the stripped staged entry_id is used. A revision
+    above 1 (the bridge reopened and re-staged the entry) is appended, so it
+    claims a new key and is reviewed again. The key is a JSON array, so
+    delimiter characters in any part cannot cause collisions.
     """
     src = (source.strip().lower() if isinstance(source, str) else "") or (
         DEFAULT_REVIEW_SOURCE
@@ -200,24 +249,29 @@ def build_review_key(source: object, content: dict[str, Any], entry_id: object) 
     if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool):
         learning_id = str(raw_id).strip()
         if learning_id:
-            return json.dumps([src, "learning", learning_id])
+            return _with_revision([src, "learning", learning_id], revision)
     entry = str(entry_id).strip() if entry_id is not None else ""
-    return json.dumps([src, "entry", entry])
+    return _with_revision([src, "entry", entry], revision)
 
 
-def reject_notice_key(entry_id: str) -> str:
-    """Key for the one-time duplicate rejection notice of a staged entry."""
-    return json.dumps(["reject", entry_id.strip()])
+def reject_notice_key(entry_id: str, revision: int = 1) -> str:
+    """Key for the one-time duplicate rejection notice of an entry revision."""
+    return _with_revision(["reject", entry_id.strip()], revision)
 
 
-def decision_delivery_key(entry_id: str, decision: str) -> str:
-    """Stable idempotency key of one decision delivery for an entry."""
-    raw = json.dumps([entry_id, decision]).encode()
+def decision_delivery_key(entry_id: str, revision: int, decision: str) -> str:
+    """Idempotency key of one decision delivery: sha256([entry, rev, decision]).
+
+    Stable across every retry of that revision (DLQ retries included, since
+    the key travels in the persisted notify payload); a new revision gets a
+    new key.
+    """
+    raw = json.dumps([entry_id, revision, decision]).encode()
     return hashlib.sha256(raw).hexdigest()
 
 
 def duplicate_reject_payload(
-    entry_id: str, original_entry_id: str, content_id: object
+    entry_id: str, original_entry_id: str, content_id: object, revision: int = 1
 ) -> dict[str, Any]:
     """Build the notify_decision payload rejecting a re-staged duplicate."""
     return {
@@ -227,11 +281,12 @@ def duplicate_reject_payload(
             f"duplicate of staged entry {original_entry_id} (learning {content_id})"
         ),
         "confidence": 1.0,
-        "delivery_key": decision_delivery_key(entry_id, "reject"),
+        "revision": revision,
+        "delivery_key": decision_delivery_key(entry_id, revision, "reject"),
     }
 
 
-def _parse_payload(raw_payload: object) -> dict[str, Any] | None:
+def parse_payload(raw_payload: object) -> dict[str, Any] | None:
     """Return a stored task payload (JSON text or dict) as a dict."""
     payload = raw_payload
     if isinstance(raw_payload, str):
@@ -244,7 +299,7 @@ def _parse_payload(raw_payload: object) -> dict[str, Any] | None:
 
 def review_key_from_payload(raw_payload: object) -> str | None:
     """Build the review key from a stored payload (None if unidentifiable)."""
-    payload = _parse_payload(raw_payload)
+    payload = parse_payload(raw_payload)
     if payload is None:
         return None
     content = payload.get("content")
@@ -252,21 +307,29 @@ def review_key_from_payload(raw_payload: object) -> str | None:
         payload.get("source"),
         content if isinstance(content, dict) else {},
         payload.get("entry_id"),
+        normalise_revision(payload.get("revision")),
     )
     # No learning id and no entry id: nothing identifies the learning.
-    return None if key.endswith('"entry", ""]') else key
+    parts = json.loads(key)
+    return None if parts[1] == "entry" and parts[2] == "" else key
+
+
+def payload_revision(raw_payload: object) -> int:
+    """Return the staging revision of a stored payload (default 1)."""
+    payload = parse_payload(raw_payload) or {}
+    return normalise_revision(payload.get("revision"))
 
 
 def payload_entry_id(raw_payload: object) -> str | None:
     """Return the stripped staged entry_id of a stored payload, if any."""
-    payload = _parse_payload(raw_payload)
+    payload = parse_payload(raw_payload)
     raw = payload.get("entry_id") if payload is not None else None
     entry = str(raw).strip() if raw is not None else ""
     return entry or None
 
 
 def _content_id(raw_payload: object) -> object:
-    payload = _parse_payload(raw_payload) or {}
+    payload = parse_payload(raw_payload) or {}
     content = payload.get("content")
     return content.get("id") if isinstance(content, dict) else None
 
@@ -350,6 +413,10 @@ class Repository:
                 return
             if current < 2:
                 await self._migrate_v2(conn)
+            # Deferred import: migrations imports this module's helpers.
+            from knowledge_curator.database.migrations import migrate_v3
+
+            await migrate_v3(conn)
             await conn.execute(
                 "INSERT OR IGNORE INTO schema_version (version) VALUES (?)",
                 (SCHEMA_VERSION,),
@@ -440,15 +507,20 @@ class Repository:
         entry_id = payload_entry_id(row["payload"])
         if entry_id is None or claim.entry_id in (None, entry_id):
             return
+        # No bridge status lookup: if the bridge already decided this entry
+        # (e.g. a legacy processing duplicate whose promotion was sent), it
+        # answers 409 already_decided, which notify_decision counts as a
+        # successful delivery, so the notice completes without overriding it.
+        revision = payload_revision(row["payload"])
         notice = QueuedTask(
             id=str(uuid.uuid4()),
             task_type=TaskType.NOTIFY_DECISION,
             priority=TaskPriority.HIGH,
             payload=duplicate_reject_payload(
-                entry_id, str(claim.entry_id), _content_id(row["payload"])
+                entry_id, str(claim.entry_id), _content_id(row["payload"]), revision
             ),
         )
-        await self._enqueue_claimed(conn, reject_notice_key(entry_id), notice)
+        await self._enqueue_claimed(conn, reject_notice_key(entry_id, revision), notice)
 
     # -------------------------------------------------------------------------
     # Claim helpers (call inside _write)
@@ -562,73 +634,164 @@ class Repository:
     # Worker lease (one worker per database)
     # -------------------------------------------------------------------------
 
-    async def acquire_worker_lease(self, owner: str, ttl: float) -> bool:
+    async def acquire_worker_lease(
+        self,
+        owner: str,
+        ttl: float,
+        *,
+        host: str = "",
+        local_takeover: bool = False,
+    ) -> int | None:
         """Take the worker lease if it is free, expired or already ours.
+
+        Every acquisition bumps the lease generation, which fences writes of
+        any earlier holder (including an earlier session of this owner).
 
         Args:
             owner: Unique id of the acquiring worker.
             ttl: Seconds until the lease expires unless renewed.
+            host: Host the acquiring worker runs on.
+            local_takeover: The caller holds this host's process lock, which
+                proves any lease recorded for the same host is dead; such a
+                lease is taken over without waiting for its (wall-clock)
+                expiry, so a backward clock step cannot stall a restart.
 
         Returns:
-            True if owner now holds the lease.
+            The new lease generation, or None if another worker holds it.
         """
         now = time.time()
         async with self._write() as conn:
             cursor = await conn.execute(
-                "INSERT INTO worker_lease (name, owner, expires_at) VALUES (?, ?, ?) "
+                "INSERT INTO worker_lease (name, owner, expires_at, generation, host) "
+                "VALUES (?, ?, ?, 1, ?) "
                 "ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, "
-                "expires_at = excluded.expires_at "
+                "expires_at = excluded.expires_at, host = excluded.host, "
+                "generation = worker_lease.generation + 1 "
                 "WHERE worker_lease.owner = excluded.owner "
                 "OR worker_lease.expires_at < ? "
-                "RETURNING owner",
-                (WORKER_LEASE, owner, now + ttl, now),
+                "OR (? AND worker_lease.host = excluded.host) "
+                "RETURNING generation",
+                (WORKER_LEASE, owner, now + ttl, host, now, local_takeover),
             )
             rows = list(await cursor.fetchall())
-        return bool(rows)
+        return int(rows[0]["generation"]) if rows else None
 
-    async def renew_worker_lease(self, owner: str, ttl: float) -> bool:
-        """Extend owner's lease; False if another worker has taken it."""
+    async def renew_worker_lease(self, fence: Fence, ttl: float) -> bool:
+        """Extend a live lease; False if it expired or another worker has it."""
+        now = time.time()
         async with self._write() as conn:
             cursor = await conn.execute(
                 "UPDATE worker_lease SET expires_at = ? WHERE name = ? AND owner = ? "
-                "RETURNING owner",
-                (time.time() + ttl, WORKER_LEASE, owner),
+                "AND generation = ? AND expires_at >= ? RETURNING owner",
+                (now + ttl, WORKER_LEASE, fence.owner, fence.generation, now),
             )
             rows = list(await cursor.fetchall())
         return bool(rows)
 
     async def release_worker_lease(self, owner: str) -> None:
-        """Give up owner's lease (no-op if another worker holds it)."""
+        """Expire owner's lease (no-op if another worker holds it).
+
+        Checked by owner only, so it also cleans up an acquisition whose
+        generation the caller never learned (cancelled after the commit).
+        The row is kept so generations keep growing.
+        """
         async with self._write() as conn:
             await conn.execute(
-                "DELETE FROM worker_lease WHERE name = ? AND owner = ?",
+                "UPDATE worker_lease SET expires_at = 0 WHERE name = ? AND owner = ?",
                 (WORKER_LEASE, owner),
             )
 
     @staticmethod
-    async def _holds_lease(conn: aiosqlite.Connection, owner: str) -> bool:
+    async def _holds_lease(conn: aiosqlite.Connection, fence: Fence) -> bool:
         cursor = await conn.execute(
             "SELECT 1 FROM worker_lease WHERE name = ? AND owner = ? "
-            "AND expires_at >= ?",
-            (WORKER_LEASE, owner, time.time()),
+            "AND generation = ? AND expires_at >= ?",
+            (WORKER_LEASE, fence.owner, fence.generation, time.time()),
         )
         return await cursor.fetchone() is not None
 
-    async def recover_abandoned_tasks(self, owner: str, max_attempts: int) -> int:
+    async def _check_fence(
+        self, conn: aiosqlite.Connection, fence: Fence | None
+    ) -> None:
+        """Refuse a worker write unless fence is the current live lease.
+
+        None skips the check (direct, non-worker callers).
+        """
+        if fence is not None and not await self._holds_lease(conn, fence):
+            raise LeaseLostError(
+                f"worker {fence.owner} generation {fence.generation} "
+                "no longer holds the queue lease"
+            )
+
+    async def claim_next_task(self, fence: Fence) -> QueuedTask | None:
+        """Atomically pick the next pending task and mark it processing.
+
+        Raises:
+            LeaseLostError: fence is not the current live lease.
+        """
+        now = datetime.now(UTC)
+        async with self._write() as conn:
+            if not await self._holds_lease(conn, fence):
+                raise LeaseLostError(f"worker {fence.owner} lost the queue lease")
+            cursor = await conn.execute(
+                "SELECT * FROM task_queue WHERE status = 'pending' "
+                "ORDER BY priority ASC, created_at ASC LIMIT 1"
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                return None
+            await conn.execute(
+                "UPDATE task_queue SET status = ?, started_at = ? WHERE id = ?",
+                (TaskStatus.PROCESSING.value, now.isoformat(), row["id"]),
+            )
+        task = self._row_to_task(row)
+        return task.model_copy(
+            update={"status": TaskStatus.PROCESSING, "started_at": now}
+        )
+
+    async def complete_task(self, task_id: str, fence: Fence | None = None) -> None:
+        """Mark a processing task completed (fenced by the lease).
+
+        A review awaiting delivery is left alone; completing a notify task
+        also completes the review waiting on it, in the same transaction.
+        """
+        now = datetime.now(UTC).isoformat()
+        async with self._write() as conn:
+            await self._check_fence(conn, fence)
+            await conn.execute(
+                "UPDATE task_queue SET status = ?, completed_at = ? "
+                "WHERE id = ? AND status = 'processing'",
+                (TaskStatus.COMPLETED.value, now, task_id),
+            )
+            await conn.execute(
+                "UPDATE task_queue SET status = ?, completed_at = ? "
+                "WHERE status = ? AND id IN "
+                "(SELECT task_id FROM review_decisions WHERE notify_task_id = ?)",
+                (
+                    TaskStatus.COMPLETED.value,
+                    now,
+                    TaskStatus.AWAITING_DELIVERY.value,
+                    task_id,
+                ),
+            )
+
+    async def recover_abandoned_tasks(self, fence: Fence, max_attempts: int) -> int:
         """Return tasks stranded in 'processing' to the retry path.
 
         Runs only for the live lease holder: a task can be processing only
-        under a lease, and owner could take the lease only once the previous
-        holder's expired, so every processing task belongs to a dead worker.
-        Each counts as a failed attempt (pending or DLQ, decided atomically
-        per task); dedupe claims are untouched.
+        under a lease, and fence could take the lease only once the previous
+        holder's expired or died, so every processing task belongs to a dead
+        worker. Each counts as a failed attempt (pending or DLQ, decided
+        atomically per task); dedupe claims are untouched.
 
         Raises:
-            LeaseLostError: owner does not hold a live lease.
+            LeaseLostError: fence is not the current live lease.
         """
         async with self._write() as conn:
-            if not await self._holds_lease(conn, owner):
-                raise LeaseLostError(f"worker {owner} does not hold the queue lease")
+            if not await self._holds_lease(conn, fence):
+                raise LeaseLostError(
+                    f"worker {fence.owner} does not hold the queue lease"
+                )
             cursor = await conn.execute(
                 "SELECT * FROM task_queue WHERE status = 'processing' "
                 "ORDER BY created_at ASC"
@@ -714,14 +877,22 @@ class Repository:
         return int(rows[0]["retry_count"]) if rows else 0
 
     async def fail_task(
-        self, task: QueuedTask, error: str, max_attempts: int
+        self,
+        task: QueuedTask,
+        error: str,
+        max_attempts: int,
+        fence: Fence | None = None,
     ) -> tuple[int, bool]:
         """Record a failed attempt and choose pending or DLQ atomically.
 
         Returns:
             (new retry count, True if the task moved to the DLQ).
+
+        Raises:
+            LeaseLostError: fence is given and is not the current live lease.
         """
         async with self._write() as conn:
+            await self._check_fence(conn, fence)
             return await self._fail_task(conn, task, error, max_attempts)
 
     async def _fail_task(
@@ -731,9 +902,12 @@ class Repository:
         error: str,
         max_attempts: int,
     ) -> tuple[int, bool]:
+        # Only a runnable attempt can fail: a review already awaiting
+        # delivery (its action succeeded and its notify is queued) stays so.
         cursor = await conn.execute(
             "UPDATE task_queue SET retry_count = retry_count + 1, "
-            "status = 'pending', error_message = ? WHERE id = ? "
+            "status = 'pending', error_message = ? "
+            "WHERE id = ? AND status IN ('pending', 'processing') "
             "RETURNING retry_count",
             (error, task.id),
         )
@@ -1075,31 +1249,81 @@ class Repository:
         )
 
     # -------------------------------------------------------------------------
-    # Review decisions (one per entry, written with its notify task)
+    # Review decisions (one per entry revision)
+    #
+    # State model: record (decision + frozen action inputs, no notify) ->
+    # store action succeeds -> finalize (applied_at + notify task + review
+    # task to awaiting_delivery, one transaction) -> notify completes, which
+    # completes the review. A review that fails before finalize retries or
+    # goes to the DLQ without any deliverable notification.
     # -------------------------------------------------------------------------
 
-    async def get_review_decision(self, entry_id: str) -> StoredDecision | None:
-        """Return the persisted decision for a staged entry, if any."""
+    async def get_review_decision(
+        self, entry_id: str, revision: int = 1
+    ) -> StoredDecision | None:
+        """Return the persisted decision for an entry revision, if any."""
         async with self._read() as conn:
-            return await self._fetch_decision(conn, entry_id)
+            return await self._fetch_decision(conn, entry_id, revision)
 
     @staticmethod
-    async def _fetch_decision(
-        conn: aiosqlite.Connection, entry_id: str
-    ) -> StoredDecision | None:
-        cursor = await conn.execute(
-            "SELECT * FROM review_decisions WHERE entry_id = ?", (entry_id,)
-        )
-        row = await cursor.fetchone()
-        if row is None:
-            return None
+    def _row_to_decision(row: aiosqlite.Row) -> StoredDecision:
+        action = row["action"]
         return StoredDecision(
+            decision_id=row["decision_id"],
             entry_id=row["entry_id"],
+            revision=int(row["revision"]),
             task_id=row["task_id"],
             review=json.loads(row["review"]),
             merge_with=row["merge_with"],
+            action=json.loads(action) if action is not None else None,
+            notify_payload=json.loads(row["notify_payload"]),
             notify_task_id=row["notify_task_id"],
+            store_ref=row["store_ref"],
             applied=row["applied_at"] is not None,
+        )
+
+    async def _fetch_decision(
+        self, conn: aiosqlite.Connection, entry_id: str, revision: int
+    ) -> StoredDecision | None:
+        cursor = await conn.execute(
+            "SELECT * FROM review_decisions WHERE entry_id = ? AND revision = ?",
+            (entry_id, revision),
+        )
+        row = await cursor.fetchone()
+        return self._row_to_decision(row) if row is not None else None
+
+    async def _fetch_decision_by_id(
+        self, conn: aiosqlite.Connection, decision_id: str
+    ) -> StoredDecision | None:
+        cursor = await conn.execute(
+            "SELECT * FROM review_decisions WHERE decision_id = ?", (decision_id,)
+        )
+        row = await cursor.fetchone()
+        return self._row_to_decision(row) if row is not None else None
+
+    @staticmethod
+    async def insert_decision_row(
+        conn: aiosqlite.Connection, stored: StoredDecision, applied_at: str | None
+    ) -> None:
+        """Insert a review_decisions row (call inside a write transaction)."""
+        await conn.execute(
+            "INSERT INTO review_decisions "
+            "(decision_id, entry_id, revision, task_id, review, merge_with, "
+            "action, notify_payload, notify_task_id, store_ref, applied_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                stored.decision_id,
+                stored.entry_id,
+                stored.revision,
+                stored.task_id,
+                json.dumps(stored.review),
+                stored.merge_with,
+                json.dumps(stored.action) if stored.action is not None else None,
+                json.dumps(stored.notify_payload),
+                stored.notify_task_id,
+                stored.store_ref,
+                applied_at,
+            ),
         )
 
     async def record_review_decision(
@@ -1108,41 +1332,51 @@ class Repository:
         review: dict[str, Any],
         notify_payload: dict[str, Any],
         merge_with: str | None = None,
+        *,
+        revision: int = 1,
+        action: dict[str, Any] | None = None,
+        fence: Fence | None = None,
     ) -> StoredDecision:
-        """Persist an entry's decision, its audit row and its notify task.
+        """Persist an entry revision's decision, action inputs and audit row.
 
-        One transaction: either all three rows commit or none do. An entry
-        has at most one decision (primary key); when one already exists it
-        is returned unchanged and nothing is written, so a re-run review can
-        never enqueue a second or conflicting decision.
+        One transaction. No notify task is created here: delivery becomes
+        eligible only in finalize_review_decision, after the store action
+        succeeded. An entry revision has at most one decision; when one
+        already exists it is returned unchanged and nothing is written, so a
+        re-run review can never record a second or conflicting decision.
 
         Args:
             task_id: Review task that made the decision.
             review: ReviewDecision as JSON-compatible dict (has entry_id).
             notify_payload: notify_decision task payload for the bridge.
             merge_with: Knowledge-store entry a merge decision targets.
+            revision: Staging revision the decision belongs to.
+            action: Frozen knowledge-store action inputs (None: no action).
+            fence: Lease of the worker writing (None: unfenced caller).
 
         Returns:
-            The entry's persisted decision.
+            The entry revision's persisted decision.
         """
         entry_id = str(review["entry_id"])
+        stored = StoredDecision(
+            decision_id=str(uuid.uuid4()),
+            entry_id=entry_id,
+            revision=revision,
+            task_id=task_id,
+            review=review,
+            merge_with=merge_with,
+            action=action,
+            notify_payload=notify_payload,
+            notify_task_id=None,
+            store_ref=None,
+            applied=False,
+        )
         async with self._write() as conn:
-            existing = await self._fetch_decision(conn, entry_id)
+            await self._check_fence(conn, fence)
+            existing = await self._fetch_decision(conn, entry_id, revision)
             if existing is not None:
                 return existing
-            notify = QueuedTask(
-                id=str(uuid.uuid4()),
-                task_type=TaskType.NOTIFY_DECISION,
-                priority=TaskPriority.HIGH,
-                payload=notify_payload,
-            )
-            await self._insert_task(conn, notify)
-            await conn.execute(
-                "INSERT INTO review_decisions "
-                "(entry_id, task_id, review, merge_with, notify_task_id) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (entry_id, task_id, json.dumps(review), merge_with, notify.id),
-            )
+            await self.insert_decision_row(conn, stored, None)
             await self._insert_decision_log(
                 conn,
                 (
@@ -1156,16 +1390,71 @@ class Repository:
                     review.get("tokens_output"),
                 ),
             )
-        return StoredDecision(entry_id, task_id, review, merge_with, notify.id, False)
+        return stored
 
-    async def mark_decision_applied(self, entry_id: str) -> None:
-        """Record that the decision's knowledge-store action has run."""
+    async def finalize_review_decision(
+        self,
+        decision_id: str,
+        task_id: str,
+        store_ref: str | None = None,
+        fence: Fence | None = None,
+    ) -> StoredDecision:
+        """Mark the store action applied and make delivery eligible.
+
+        One transaction: sets applied_at (and the store reference), creates
+        the notify_decision task unless one exists, points the decision at
+        the current review task and moves that task to awaiting_delivery
+        until its notification completes. Call only after the action
+        succeeded (or when the decision has none).
+
+        Raises:
+            LeaseLostError: fence is given and is not the current live lease.
+            ValueError: No such decision.
+        """
         async with self._write() as conn:
+            await self._check_fence(conn, fence)
+            stored = await self._fetch_decision_by_id(conn, decision_id)
+            if stored is None:
+                raise ValueError(f"unknown review decision {decision_id}")
+            notify_id = stored.notify_task_id
+            if notify_id is None:
+                notify = QueuedTask(
+                    id=str(uuid.uuid4()),
+                    task_type=TaskType.NOTIFY_DECISION,
+                    priority=TaskPriority.HIGH,
+                    payload=stored.notify_payload,
+                )
+                await self._insert_task(conn, notify)
+                notify_id = notify.id
             await conn.execute(
-                "UPDATE review_decisions SET applied_at = ? "
-                "WHERE entry_id = ? AND applied_at IS NULL",
-                (datetime.now(UTC).isoformat(), entry_id),
+                "UPDATE review_decisions SET "
+                "applied_at = COALESCE(applied_at, ?), "
+                "store_ref = COALESCE(?, store_ref), "
+                "notify_task_id = ?, task_id = ? WHERE decision_id = ?",
+                (
+                    datetime.now(UTC).isoformat(),
+                    store_ref,
+                    notify_id,
+                    task_id,
+                    decision_id,
+                ),
             )
+            if not await self._is_completed(conn, notify_id):
+                await conn.execute(
+                    "UPDATE task_queue SET status = ? "
+                    "WHERE id = ? AND status = 'processing'",
+                    (TaskStatus.AWAITING_DELIVERY.value, task_id),
+                )
+            final = await self._fetch_decision_by_id(conn, decision_id)
+        return final if final is not None else stored
+
+    @staticmethod
+    async def _is_completed(conn: aiosqlite.Connection, task_id: str) -> bool:
+        cursor = await conn.execute(
+            "SELECT 1 FROM task_queue WHERE id = ? AND status = ?",
+            (task_id, TaskStatus.COMPLETED.value),
+        )
+        return await cursor.fetchone() is not None
 
     # -------------------------------------------------------------------------
     # Cost Tracking Operations

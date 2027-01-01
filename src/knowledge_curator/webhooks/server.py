@@ -252,7 +252,7 @@ class WebhookServer:
         )
 
     async def _health_check(self, response: Response) -> HealthResponse:
-        """Perform health check (HTTP 503 when unhealthy).
+        """Perform health check (HTTP 503 when unhealthy or shutting down).
 
         Returns:
             Health status response.
@@ -260,7 +260,7 @@ class WebhookServer:
         health = await self.daemon.health_check()
 
         status = str(health["status"])
-        if status == "unhealthy":
+        if status in ("unhealthy", "shutting_down"):
             response.status_code = 503
         queue_data = health.get("queue", {})
         worker_data = health.get("worker", {})

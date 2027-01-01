@@ -68,6 +68,15 @@ class StagedLearningPayload(BaseModel):
         default_factory=dict,
         description="Additional metadata",
     )
+    revision: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "Staging revision. The bridge increments it when it reopens an "
+            "entry and stages it again; a new revision is reviewed anew, a "
+            "redelivery of the same revision is a duplicate."
+        ),
+    )
 
 
 class OutcomePayload(BaseModel):

@@ -407,6 +407,33 @@ class KnowledgeStoreClient:
             logger.error(f"Knowledge Store list_entries error: {e}")
             return []
 
+    async def find_entry_by_source_session(self, source_session: str) -> str | None:
+        """Return the id of an entry whose source_session equals the value.
+
+        Used as a lookup-before-create: the store has no idempotency key, so
+        a promotion is tagged with a stable operation marker. The filter is
+        re-checked client-side. Unlike list_entries, errors propagate, so a
+        failed lookup never looks like "not found" (which would re-create).
+
+        Args:
+            source_session: Exact source_session value to find.
+
+        Returns:
+            Matching entry id, or None if no entry has that value.
+        """
+        result = await self._execute_tool(
+            "list_entries",
+            {"filters": {"source_session": source_session}, "limit": 10, "offset": 0},
+        )
+        for entry_data in result.get("entries", []):
+            if (
+                isinstance(entry_data, dict)
+                and entry_data.get("source_session") == source_session
+                and entry_data.get("id")
+            ):
+                return str(entry_data["id"])
+        return None
+
     async def get_stats(self) -> dict[str, Any]:
         """Get collection statistics.
 

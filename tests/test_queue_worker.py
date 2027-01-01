@@ -172,10 +172,13 @@ class TestWorkerLease:
     ) -> None:
         dead = _queue(repo, tmp_path, ttl=60)
         assert await dead.acquire_lease()
+        dead_fence = dead.fence
+        assert dead_fence is not None
         await repo.enqueue_task(_task("t-1"))
         await repo.update_task_status("t-1", TaskStatus.PROCESSING)
         await repo.conn.execute("UPDATE worker_lease SET expires_at = 0")
         await repo.conn.commit()
+        dead._process_lock.release()  # the process died
 
         heir = _queue(repo, tmp_path)
         assert await heir.acquire_lease()
@@ -185,10 +188,10 @@ class TestWorkerLease:
         assert task is not None
         assert task.status == TaskStatus.PENDING
         assert task.retry_count == 1
-        assert not await dead.repo.renew_worker_lease(dead.worker_id, 60)
+        assert not await dead.repo.renew_worker_lease(dead_fence, 60)
 
     @pytest.mark.asyncio
-    async def test_lost_lease_cancels_worker(
+    async def test_lost_lease_ends_session_and_supervisor_reacquires(
         self, repo: Repository, tmp_path: Path
     ) -> None:
         queue = _queue(repo, tmp_path)
@@ -198,11 +201,22 @@ class TestWorkerLease:
             return queue.is_ready
 
         await _wait_for(ready)
+        first = queue.fence
+        assert first is not None
         await repo.conn.execute("UPDATE worker_lease SET owner = 'usurper'")
         await repo.conn.commit()
 
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(runner, timeout=3.0)
+        # The session ends; holding this host's process lock proves the
+        # same-host 'usurper' is dead, so the supervisor takes over again.
+        async def reacquired() -> bool:
+            fence = queue.fence
+            return queue.is_ready and fence is not None and fence != first
+
+        await _wait_for(reacquired)
+        fence = queue.fence
+        assert fence is not None
+        assert fence.generation > first.generation
+        await _stop(queue, runner)
         assert queue.worker_state == "stopped"
 
 
@@ -283,7 +297,12 @@ class TestWorkerHealth:
         health = await daemon.health_check()
 
         assert health["status"] == "unhealthy"
-        assert health["worker"] == {"alive": False, "ready": False, "state": "stopped"}
+        assert health["worker"] == {
+            "alive": False,
+            "ready": False,
+            "state": "stopped",
+            "lease_renewal_overdue": False,
+        }
 
     @pytest.mark.asyncio
     async def test_running_worker_reports_healthy(
@@ -301,7 +320,12 @@ class TestWorkerHealth:
         await _stop(queue, daemon._queue_task)
 
         assert health["status"] == "healthy"
-        assert health["worker"] == {"alive": True, "ready": True, "state": "running"}
+        assert health["worker"] == {
+            "alive": True,
+            "ready": True,
+            "state": "running",
+            "lease_renewal_overdue": False,
+        }
 
     def test_health_endpoint_returns_503_when_unhealthy(self) -> None:
         daemon = MagicMock()

@@ -41,7 +41,9 @@ def review_dedupe_key(payload: StagedLearningPayload) -> str:
     session-intelligence). The key is a JSON array, so delimiters inside any
     part cannot collide with another key.
     """
-    return build_review_key(payload.source, payload.content, payload.entry_id)
+    return build_review_key(
+        payload.source, payload.content, payload.entry_id, payload.revision
+    )
 
 
 class WebhookHandlers:
@@ -91,10 +93,12 @@ class WebhookHandlers:
         entry gets a persisted, enqueue-once reject notice (delivered by the
         worker with normal retry/DLQ) before the webhook is acknowledged.
 
-        Claims are permanent by design: a corrected learning under the same id
-        is not re-reviewed, because session-intelligence learning dicts change
-        on every use (success_count, last_used), so content-hash keys would
-        recreate the flood.
+        Claims are permanent per revision: a corrected learning under the same
+        id is not re-reviewed, because session-intelligence learning dicts
+        change on every use (success_count, last_used), so content-hash keys
+        would recreate the flood. A legitimate re-review starts only when the
+        bridge reopens the entry and stages it with a higher revision, which
+        claims a new key and gets its own decision and delivery key.
 
         Args:
             event: Webhook event.
@@ -119,6 +123,7 @@ class WebhookHandlers:
                 "source": payload.source,
                 "session_id": payload.session_id,
                 "metadata": payload.metadata,
+                "revision": payload.revision,
                 "webhook_id": event.webhook_id,
             },
             priority=TaskPriority.HIGH,
@@ -150,9 +155,9 @@ class WebhookHandlers:
 
         _, existing = await self.task_queue.enqueue_if_unclaimed(
             TaskType.NOTIFY_DECISION,
-            reject_notice_key(entry_id),
+            reject_notice_key(entry_id, payload.revision),
             duplicate_reject_payload(
-                entry_id, claim.entry_id, payload.content.get("id")
+                entry_id, claim.entry_id, payload.content.get("id"), payload.revision
             ),
             priority=TaskPriority.HIGH,
         )
