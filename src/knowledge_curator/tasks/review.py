@@ -11,7 +11,6 @@ Implements FR-2.1 from PRD: review_staged_entry task that:
 from __future__ import annotations
 
 import logging
-import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -24,18 +23,13 @@ from knowledge_curator.clients import (
     StagedEntry,
 )
 from knowledge_curator.config import Settings
-from knowledge_curator.core.models import (
-    DecisionType,
-    QueuedTask,
-    ReviewDecision,
-    TaskPriority,
-    TaskType,
-)
+from knowledge_curator.core.models import DecisionType, ReviewDecision
 from knowledge_curator.llm.client import CuratorLLMClient, LLMUsage
 from knowledge_curator.llm.prompts import REVIEW_SYSTEM_PROMPT, format_review_prompt
+from knowledge_curator.tasks.notify import notify_payload
 
 if TYPE_CHECKING:
-    from knowledge_curator.database.repository import Repository
+    from knowledge_curator.database.repository import Repository, StoredDecision
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +90,11 @@ async def review_staged_entry(
     entry_id = payload.entry_id
     logger.info(f"Starting review for entry {entry_id}")
 
+    # A recovered or retried review resumes from its persisted decision.
+    stored = await _stored_decision(entry_id, context, task_id)
+    if stored is not None:
+        return await _resume_review(stored, context)
+
     # Step 1: Fetch entry from knowledge-bridge
     entry = await context.bridge_client.get_staged_entry(entry_id)
     if entry is None:
@@ -105,34 +104,34 @@ async def review_staged_entry(
     similar_entries = await _search_similar(entry, context)
 
     # Step 3: Apply similarity-based pre-filtering
+    merge_with: str | None = None
     prefilter_result = _prefilter_by_similarity(similar_entries, context.settings)
     if prefilter_result is not None:
         logger.info(f"Entry {entry_id} pre-filtered: {prefilter_result.decision}")
-        # Notify bridge and return early
-        await _notify_decision(entry_id, prefilter_result, context)
-        await _log_decision(task_id, prefilter_result, context)
-        return prefilter_result
+        decision = prefilter_result.model_copy(update={"entry_id": entry_id})
+    else:
+        # Step 4: LLM evaluation for novel/partial overlap cases
+        llm_response, usage = await _llm_evaluate(entry, similar_entries, context)
+        # Step 5: Build final decision
+        decision = _build_decision(entry, llm_response, similar_entries, context, usage)
+        merge_with = llm_response.merge_with
 
-    # Step 4: LLM evaluation for novel/partial overlap cases
-    llm_response, usage = await _llm_evaluate(entry, similar_entries, context)
-
-    # Step 5: Build final decision
-    decision = _build_decision(entry, llm_response, similar_entries, context, usage)
-
-    # Step 6: Notify knowledge-bridge
-    await _notify_decision(entry_id, decision, context)
-    await _log_decision(task_id, decision, context)
+    # Step 6: Persist the decision with its notify task (or notify directly)
+    if context.repository is not None and task_id is not None:
+        stored = await context.repository.record_review_decision(
+            task_id,
+            decision.model_dump(mode="json"),
+            notify_payload(_curation_decision(entry_id, decision)),
+            merge_with,
+        )
+        decision = ReviewDecision.model_validate(stored.review)
+        merge_with = stored.merge_with
+    else:
+        await _notify_decision(entry_id, decision, context)
 
     # Step 7: Execute decision (promote to knowledge-store if needed)
-    if decision.decision == DecisionType.PROMOTE:
-        await _promote_to_knowledge_store(entry, context)
-    elif decision.decision == DecisionType.MERGE and decision.merged_content:
-        await _merge_with_existing(
-            entry,
-            llm_response.merge_with,  # type: ignore
-            decision.merged_content,
-            context,
-        )
+    await _apply_decision(entry, decision, merge_with, context)
+    await _mark_applied(entry_id, context, task_id)
 
     logger.info(
         f"Completed review for {entry_id}: {decision.decision} "
@@ -140,6 +139,69 @@ async def review_staged_entry(
     )
 
     return decision
+
+
+async def _stored_decision(
+    entry_id: str, context: ReviewContext, task_id: str | None
+) -> StoredDecision | None:
+    if context.repository is None or task_id is None:
+        return None
+    return await context.repository.get_review_decision(entry_id)
+
+
+async def _resume_review(
+    stored: StoredDecision, context: ReviewContext
+) -> ReviewDecision:
+    """Finish a review from its persisted decision without re-running the LLM.
+
+    The decision and its notify task were committed together, so delivery
+    is already queued; only an unapplied knowledge-store action remains.
+    """
+    decision = ReviewDecision.model_validate(stored.review)
+    logger.info(
+        f"Resuming review of {stored.entry_id} from persisted decision "
+        f"{decision.decision} (no LLM re-run)"
+    )
+    if not stored.applied and _needs_apply(decision, stored.merge_with):
+        entry = await context.bridge_client.get_staged_entry(stored.entry_id)
+        if entry is None:
+            raise ValueError(f"Entry not found: {stored.entry_id}")
+        await _apply_decision(entry, decision, stored.merge_with, context)
+    if context.repository is not None:
+        await context.repository.mark_decision_applied(stored.entry_id)
+    return decision
+
+
+def _needs_apply(decision: ReviewDecision, merge_with: str | None) -> bool:
+    if decision.decision == DecisionType.PROMOTE:
+        return True
+    return (
+        decision.decision == DecisionType.MERGE
+        and bool(decision.merged_content)
+        and merge_with is not None
+    )
+
+
+async def _apply_decision(
+    entry: StagedEntry,
+    decision: ReviewDecision,
+    merge_with: str | None,
+    context: ReviewContext,
+) -> None:
+    """Run the knowledge-store action of a promote or merge decision."""
+    if not _needs_apply(decision, merge_with):
+        return
+    if decision.decision == DecisionType.PROMOTE:
+        await _promote_to_knowledge_store(entry, context)
+    elif decision.merged_content and merge_with is not None:
+        await _merge_with_existing(entry, merge_with, decision.merged_content, context)
+
+
+async def _mark_applied(
+    entry_id: str, context: ReviewContext, task_id: str | None
+) -> None:
+    if context.repository is not None and task_id is not None:
+        await context.repository.mark_decision_applied(entry_id)
 
 
 async def _search_similar(
@@ -341,19 +403,8 @@ def _build_decision(
     )
 
 
-async def _notify_decision(
-    entry_id: str,
-    decision: ReviewDecision,
-    context: ReviewContext,
-) -> None:
-    """Notify knowledge-bridge of the curation decision.
-
-    Args:
-        entry_id: Entry ID.
-        decision: The decision made.
-        context: Execution context.
-    """
-    # Map DecisionType to API decision string
+def _curation_decision(entry_id: str, decision: ReviewDecision) -> CurationDecision:
+    """Map a ReviewDecision to the bridge's CurationDecision body."""
     decision_str: Literal["promote", "reject", "merge", "flag_human"]
     if decision.decision == DecisionType.PROMOTE:
         decision_str = "promote"
@@ -364,7 +415,7 @@ async def _notify_decision(
     else:
         decision_str = "flag_human"
 
-    curation_decision = CurationDecision(
+    return CurationDecision(
         entry_id=entry_id,
         decision=decision_str,
         reason=decision.reason,
@@ -373,70 +424,32 @@ async def _notify_decision(
         similar_entries=decision.similar_entries,
     )
 
-    try:
-        success = await context.bridge_client.notify_decision(curation_decision)
-    except Exception as e:
-        logger.warning(f"Notify decision for {entry_id} raised: {e}")
-        success = False
-    if success:
-        return
 
-    # Never report the review complete while the bridge entry stays pending:
-    # persist the decision as a retryable notify task (no LLM re-run), or
-    # fail the review when there is nowhere to persist it.
-    if context.repository is None:
-        raise RuntimeError(f"Failed to notify bridge of decision for {entry_id}")
-    await context.repository.enqueue_task(
-        QueuedTask(
-            id=str(uuid.uuid4()),
-            task_type=TaskType.NOTIFY_DECISION,
-            priority=TaskPriority.HIGH,
-            payload=curation_decision.model_dump(),
-        )
-    )
-    logger.warning(
-        f"Failed to notify bridge of decision for {entry_id}; queued for retry"
-    )
-
-
-async def _log_decision(
-    task_id: str | None,
+async def _notify_decision(
+    entry_id: str,
     decision: ReviewDecision,
     context: ReviewContext,
 ) -> None:
-    """Persist a curation decision to the audit decision log.
+    """Notify knowledge-bridge directly (no repository to persist into).
 
-    A no-op when no repository or task_id is available, so callers and
-    tests that construct a ``ReviewContext`` without a repository (or that
-    do not pass a ``task_id``) are unaffected. Failures to write the audit
-    log are logged but never raised, since the decision has already been
-    made and notified to the bridge.
+    Used only when the review has no repository or task id; with one, the
+    decision is delivered by its persisted notify_decision task instead.
 
-    Args:
-        task_id: Queued task ID the decision belongs to.
-        decision: The decision to persist.
-        context: Execution context.
+    Raises:
+        RuntimeError: The bridge did not accept the decision, so the review
+            must not be reported complete.
     """
-    if context.repository is None or task_id is None:
-        logger.debug(
-            f"Skipping decision log write for entry {decision.entry_id} "
-            "(no repository or task_id)"
-        )
-        return
-
+    curation_decision = _curation_decision(entry_id, decision)
+    key = notify_payload(curation_decision)["delivery_key"]
     try:
-        await context.repository.log_decision(
-            task_id=task_id,
-            entry_id=decision.entry_id,
-            decision=decision.decision.value,
-            confidence=decision.confidence,
-            reason=decision.reason,
-            model_used=decision.model_used,
-            tokens_input=decision.tokens_input,
-            tokens_output=decision.tokens_output,
+        success = await context.bridge_client.notify_decision(
+            curation_decision, idempotency_key=key
         )
     except Exception as e:
-        logger.warning(f"Failed to log decision for entry {decision.entry_id}: {e}")
+        logger.warning(f"Notify decision for {entry_id} raised: {e}")
+        success = False
+    if not success:
+        raise RuntimeError(f"Failed to notify bridge of decision for {entry_id}")
 
 
 async def _promote_to_knowledge_store(

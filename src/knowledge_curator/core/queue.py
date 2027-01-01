@@ -8,9 +8,12 @@ Provides a high-level interface for task queue operations with:
 """
 
 import asyncio
+import contextlib
+import time
 import uuid
 from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
 
 from loguru import logger
@@ -28,6 +31,19 @@ from knowledge_curator.logging import clear_task_context, set_task_context
 # Type alias for task handlers
 TaskHandler = Callable[[QueuedTask], Coroutine[Any, Any, None]]
 
+DEFAULT_LEASE_TTL = 60.0
+DEFAULT_RECOVERY_BACKOFF = 1.0
+MAX_RECOVERY_BACKOFF = 30.0
+
+
+class WorkerState(StrEnum):
+    """Lifecycle of the queue worker."""
+
+    STOPPED = "stopped"
+    WAITING_FOR_LEASE = "waiting_for_lease"
+    RECOVERING = "recovering"
+    RUNNING = "running"
+
 
 class TaskQueue:
     """High-level task queue manager.
@@ -40,17 +56,30 @@ class TaskQueue:
     - Graceful shutdown with task completion
     """
 
-    def __init__(self, repository: Repository, settings: Settings) -> None:
+    def __init__(
+        self,
+        repository: Repository,
+        settings: Settings,
+        *,
+        lease_ttl: float = DEFAULT_LEASE_TTL,
+        recovery_backoff: float = DEFAULT_RECOVERY_BACKOFF,
+    ) -> None:
         """Initialize task queue.
 
         Args:
             repository: Database repository instance.
             settings: Application settings.
+            lease_ttl: Seconds the worker lease lives without a heartbeat.
+            recovery_backoff: First delay before retrying failed recovery.
         """
         self.repo = repository
         self.settings = settings
+        self.worker_id = uuid.uuid4().hex
+        self.lease_ttl = lease_ttl
+        self.recovery_backoff = recovery_backoff
         self._handlers: dict[TaskType, TaskHandler] = {}
         self._running = False
+        self._state = WorkerState.STOPPED
         self._current_task: QueuedTask | None = None
         self._task_completed_event = asyncio.Event()
         self._task_completed_event.set()  # Initially no task running
@@ -138,22 +167,29 @@ class TaskQueue:
         )
         return task.id, None
 
+    async def acquire_lease(self) -> bool:
+        """Try to take the single-worker lease for this database."""
+        return await self.repo.acquire_worker_lease(self.worker_id, self.lease_ttl)
+
     async def recover_abandoned_tasks(self) -> int:
         """Return tasks stranded in 'processing' to the retry path.
 
-        Assumes a single worker per database: at worker startup no task can
-        legitimately be processing, so each one was abandoned by a crash or
-        forced shutdown. Each counts as a failed attempt (so a task that keeps
+        Requires the worker lease, so only tasks of an expired owner are
+        reclaimed. Each counts as a failed attempt (a task that keeps
         crashing the daemon ends in the DLQ); dedupe claims are untouched.
 
         Returns:
             Number of tasks recovered.
+
+        Raises:
+            LeaseLostError: This worker does not hold the lease.
         """
-        abandoned = await self.repo.get_tasks_by_status(TaskStatus.PROCESSING)
-        for task in abandoned:
-            logger.warning(f"Recovering abandoned task {task.id[:8]}...")
-            await self._handle_failure(task, "abandoned while processing")
-        return len(abandoned)
+        recovered = await self.repo.recover_abandoned_tasks(
+            self.worker_id, self.settings.retry.max_attempts
+        )
+        if recovered:
+            logger.warning(f"Recovered {recovered} abandoned task(s)")
+        return recovered
 
     async def process_next(self) -> bool:
         """Process the next task in the queue.
@@ -207,11 +243,12 @@ class TaskQueue:
             task: Failed task.
             error: Error message.
         """
-        new_retry_count = await self.repo.increment_retry(task.id)
+        new_retry_count, dead = await self.repo.fail_task(
+            task, error, self.settings.retry.max_attempts
+        )
 
-        if new_retry_count >= self.settings.retry.max_attempts:
-            logger.warning(f"Task {task.id[:8]}... exceeded retries, moving to DLQ")
-            await self.repo.move_to_dlq(task, error)
+        if dead:
+            logger.warning(f"Task {task.id[:8]}... exceeded retries, moved to DLQ")
         else:
             # Calculate backoff delay
             delay = self.settings.retry.backoff_base_seconds * (
@@ -221,18 +258,98 @@ class TaskQueue:
                 f"Task {task.id[:8]}... retry {new_retry_count}/{self.settings.retry.max_attempts} "
                 f"in {delay}s"
             )
-            # Task is already set back to pending by increment_retry
+            # Task is already set back to pending by fail_task
 
     async def run(self, poll_interval: float = 1.0) -> None:
         """Run the queue processor loop.
+
+        Waits for the single-worker lease, keeps it alive with a heartbeat,
+        recovers abandoned tasks (retrying with backoff) and then processes
+        tasks. Losing the lease cancels this worker so it never runs
+        alongside the new owner.
 
         Args:
             poll_interval: Seconds to wait when queue is empty.
         """
         self._running = True
-        recovered = await self.recover_abandoned_tasks()
-        logger.info(f"Task queue processor started (recovered {recovered} tasks)")
+        worker = asyncio.current_task()
+        try:
+            if not await self._wait_for_lease():
+                return
+            heartbeat = asyncio.create_task(self._heartbeat(worker))
+            try:
+                if await self._recover_with_retry():
+                    self._state = WorkerState.RUNNING
+                    await self._process_loop(poll_interval)
+            finally:
+                heartbeat.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await heartbeat
+                await self._release_lease()
+        finally:
+            self._state = WorkerState.STOPPED
+            logger.info("Task queue processor stopped")
 
+    async def _wait_for_lease(self) -> bool:
+        """Block until this worker holds the lease (False if stopped)."""
+        self._state = WorkerState.WAITING_FOR_LEASE
+        while self._running:
+            try:
+                if await self.acquire_lease():
+                    logger.info(f"Worker {self.worker_id[:8]} holds the queue lease")
+                    return True
+                logger.warning(
+                    "Another worker holds the queue lease for this database; waiting"
+                )
+            except Exception as e:
+                logger.warning(f"Acquiring the queue lease failed: {e}")
+            await asyncio.sleep(self.lease_ttl / 3)
+        return False
+
+    async def _recover_with_retry(self) -> bool:
+        """Recover abandoned tasks, retrying failures with backoff."""
+        self._state = WorkerState.RECOVERING
+        delay = self.recovery_backoff
+        while self._running:
+            try:
+                recovered = await self.recover_abandoned_tasks()
+            except Exception as e:
+                logger.warning(f"Task recovery failed ({e}); retrying in {delay}s")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, MAX_RECOVERY_BACKOFF)
+                continue
+            logger.info(f"Task queue processor started (recovered {recovered} tasks)")
+            return True
+        return False
+
+    async def _heartbeat(self, worker: asyncio.Task[Any] | None) -> None:
+        """Renew the lease; cancel the worker once it can no longer be held."""
+        renewed_at = time.monotonic()
+        while True:
+            await asyncio.sleep(self.lease_ttl / 3)
+            try:
+                held = await self.repo.renew_worker_lease(
+                    self.worker_id, self.lease_ttl
+                )
+            except Exception as e:
+                logger.warning(f"Lease renewal failed: {e}")
+                held = time.monotonic() - renewed_at < self.lease_ttl
+            else:
+                renewed_at = time.monotonic() if held else renewed_at
+            if not held:
+                logger.error("Queue lease lost; stopping this worker")
+                self._running = False
+                if worker is not None:
+                    worker.cancel()
+                return
+
+    async def _release_lease(self) -> None:
+        try:
+            await self.repo.release_worker_lease(self.worker_id)
+        except Exception as e:
+            logger.warning(f"Releasing the queue lease failed: {e}")
+
+    async def _process_loop(self, poll_interval: float) -> None:
         while self._running:
             try:
                 processed = await self.process_next()
@@ -243,12 +360,20 @@ class TaskQueue:
                 logger.exception(f"Queue processor error: {e}")
                 await asyncio.sleep(poll_interval)
 
-        logger.info("Task queue processor stopped")
-
     def stop(self) -> None:
         """Signal the queue processor to stop."""
         self._running = False
         logger.info("Task queue processor stopping...")
+
+    @property
+    def worker_state(self) -> str:
+        """Lifecycle state of the worker (see WorkerState)."""
+        return self._state.value
+
+    @property
+    def is_ready(self) -> bool:
+        """True once the worker holds the lease, has recovered and runs."""
+        return self._state == WorkerState.RUNNING
 
     @property
     def is_processing(self) -> bool:
@@ -310,6 +435,7 @@ class TaskQueue:
             "dead_letter_queue": dlq_count,
             "handlers_registered": list(self._handlers.keys()),
             "running": self._running,
+            "worker_state": self._state.value,
             "current_task": self._current_task.id if self._current_task else None,
         }
 

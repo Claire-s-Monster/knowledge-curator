@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from knowledge_curator.clients import StagedEntry
 from knowledge_curator.config import Settings
 from knowledge_curator.core.models import (
     DecisionType,
@@ -24,10 +25,17 @@ from knowledge_curator.database.repository import (
     Claim,
     ClaimConflictError,
     Repository,
+    decision_delivery_key,
     reject_notice_key,
 )
+from knowledge_curator.llm.client import LLMUsage
 from knowledge_curator.tasks.notify import deliver_decision
-from knowledge_curator.tasks.review import ReviewContext, _notify_decision
+from knowledge_curator.tasks.review import (
+    ReviewContext,
+    ReviewPayload,
+    _notify_decision,
+    review_staged_entry,
+)
 from knowledge_curator.webhooks.handlers import (
     HandleResult,
     WebhookHandlers,
@@ -335,6 +343,7 @@ class TestDuplicateRejectJob:
             "decision": "reject",
             "reason": "duplicate of staged entry e-1 (learning learn_1)",
             "confidence": 1.0,
+            "delivery_key": decision_delivery_key("e-2", "reject"),
         }
         assert reject_notice_key("e-2") in await _claim_rows(repo)
 
@@ -543,6 +552,7 @@ class TestProcessingRecovery:
         assert first.task_id is not None
         await repo.update_task_status(first.task_id, TaskStatus.PROCESSING)
 
+        assert await queue.acquire_lease()
         assert await queue.recover_abandoned_tasks() == 1
 
         task = await repo.get_task(first.task_id)
@@ -577,12 +587,20 @@ class TestProcessingRecovery:
         self, queue: TaskQueue, repo: Repository
     ) -> None:
         await repo.enqueue_task(_task("t-1"))
+        assert await queue.acquire_lease()
         for _ in range(queue.settings.retry.max_attempts):
             await repo.update_task_status("t-1", TaskStatus.PROCESSING)
             await queue.recover_abandoned_tasks()
 
         assert await repo.get_task("t-1") is None
         assert await repo.get_dlq_count() == 1
+
+
+async def _as_legacy(repo: Repository) -> None:
+    """Mark the database as pre-migration (schema version 1)."""
+    await repo.conn.execute("DELETE FROM schema_version")
+    await repo.conn.execute("INSERT INTO schema_version (version) VALUES (1)")
+    await repo.conn.commit()
 
 
 class TestSchemaUpgrade:
@@ -598,6 +616,7 @@ class TestSchemaUpgrade:
         await repo.enqueue_task(done)
         assert await _claim_rows(repo) == {}
 
+        await _as_legacy(repo)
         await repo._init_schema()
         await repo._init_schema()
 
@@ -610,6 +629,7 @@ class TestSchemaUpgrade:
         stranded.status = TaskStatus.PROCESSING
         await repo.enqueue_task(stranded)
 
+        await _as_legacy(repo)
         await repo._init_schema()
 
         assert await _claim_rows(repo) == {LEARN_1_KEY: "old-3"}
@@ -620,6 +640,7 @@ class TestSchemaUpgrade:
         await repo.enqueue_task(_task("old-2", entry_id="e-2", offset=1))
         await repo.enqueue_task(_task("old-3", entry_id="e-1", offset=2))
 
+        await _as_legacy(repo)
         await repo._init_schema()
         await repo._init_schema()
 
@@ -687,6 +708,36 @@ class TestSchemaUpgrade:
             await first.close()
             await second.close()
 
+    @pytest.mark.asyncio
+    async def test_reconciliation_migration_runs_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[int] = []
+        real = Repository._reconcile_reviews
+
+        async def counting(self: Repository, conn: Any) -> None:
+            calls.append(1)
+            await real(self, conn)
+
+        monkeypatch.setattr(Repository, "_reconcile_reviews", counting)
+        db_path = tmp_path / "once.db"
+        for _ in range(3):
+            repository = Repository(db_path)
+            await repository.connect()
+            await repository.close()
+
+        assert len(calls) == 1
+        check = Repository(db_path)
+        await check.connect()
+        try:
+            cursor = await check.conn.execute("SELECT MAX(version) FROM schema_version")
+            row = await cursor.fetchone()
+            assert row is not None
+            assert row[0] == 2
+        finally:
+            await check.close()
+        assert len(calls) == 1
+
 
 class TestReviewNotifyFailure:
     """A failed decision notify never completes silently."""
@@ -715,28 +766,26 @@ class TestReviewNotifyFailure:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("failure", [False, RuntimeError("down")])
-    async def test_failed_notify_persists_retryable_notify_task(
-        self, repo: Repository, failure: object
-    ) -> None:
+    async def test_failed_direct_notify_fails_review(self, failure: object) -> None:
         bridge = AsyncMock()
         if isinstance(failure, Exception):
             bridge.notify_decision = AsyncMock(side_effect=failure)
         else:
             bridge.notify_decision = AsyncMock(return_value=failure)
 
-        await _notify_decision("e-1", self._decision(), self._context(bridge, repo))
-
-        [notify] = await _rejects(repo)
-        assert notify.payload["entry_id"] == "e-1"
-        assert notify.payload["decision"] == "promote"
-
-    @pytest.mark.asyncio
-    async def test_failed_notify_without_repository_fails_review(self) -> None:
-        bridge = AsyncMock()
-        bridge.notify_decision = AsyncMock(return_value=False)
-
         with pytest.raises(RuntimeError, match="Failed to notify"):
             await _notify_decision("e-1", self._decision(), self._context(bridge, None))
+
+    @pytest.mark.asyncio
+    async def test_direct_notify_sends_delivery_key(self) -> None:
+        bridge = AsyncMock()
+        bridge.notify_decision = AsyncMock(return_value=True)
+
+        await _notify_decision("e-1", self._decision(), self._context(bridge, None))
+
+        assert bridge.notify_decision.await_args.kwargs == {
+            "idempotency_key": decision_delivery_key("e-1", "promote")
+        }
 
     @pytest.mark.asyncio
     async def test_review_task_not_completed_when_notify_fails(
@@ -770,15 +819,198 @@ class TestReviewNotifyFailure:
             await deliver_decision(task.payload, bridge)
 
         queue.register_handler(TaskType.NOTIFY_DECISION, deliver)
-        await _notify_decision("e-1", self._decision(), self._context(bridge, repo))
-        [notify] = await _rejects(repo)
+        stored = await repo.record_review_decision(
+            "t-1",
+            self._decision().model_dump(mode="json"),
+            {"entry_id": "e-1", "decision": "promote", "reason": "r", "confidence": 1},
+        )
 
         await queue.process_next()
 
-        task = await repo.get_task(notify.id)
+        task = await repo.get_task(stored.notify_task_id)
         assert task is not None
         assert task.status == TaskStatus.PENDING
         assert task.retry_count == 1
+
+
+def _staged_entry() -> StagedEntry:
+    return StagedEntry(
+        id="e-1", source="session-intelligence", content={"pattern": "p"}
+    )
+
+
+class TestDurableReviewDecision:
+    """R9/N3: decision and notify task commit together, once per entry."""
+
+    @staticmethod
+    def _context(repository: Repository, llm_decision: str) -> ReviewContext:
+        llm = AsyncMock()
+        usage = LLMUsage(input_tokens=3, output_tokens=2, total_tokens=5, cost_usd=0)
+        llm.complete_json = AsyncMock(
+            return_value=(
+                {"decision": llm_decision, "confidence": 0.9, "reason": "r"},
+                usage,
+            )
+        )
+        store = AsyncMock()
+        store.search_similar = AsyncMock(return_value=[])
+        store.contribute_pattern = AsyncMock(return_value="ks-1")
+        bridge = AsyncMock()
+        bridge.get_staged_entry = AsyncMock(return_value=_staged_entry())
+        bridge.notify_decision = AsyncMock(return_value=True)
+        return ReviewContext(
+            settings=Settings(log_level="DEBUG"),
+            llm_client=llm,
+            knowledge_store_client=store,
+            bridge_client=bridge,
+            repository=repository,
+        )
+
+    @staticmethod
+    async def _decision_rows(repo: Repository) -> int:
+        cursor = await repo.conn.execute("SELECT COUNT(*) FROM review_decisions")
+        row = await cursor.fetchone()
+        return int(row[0]) if row else 0
+
+    @pytest.mark.asyncio
+    async def test_review_persists_decision_with_notify_task(
+        self, repo: Repository, queue: TaskQueue
+    ) -> None:
+        context = self._context(repo, "promote")
+        await repo.enqueue_task(_task("t-1"))
+
+        async def review(task: QueuedTask) -> None:
+            await review_staged_entry(
+                ReviewPayload(entry_id="e-1"), context, task_id=task.id
+            )
+
+        queue.register_handler(TaskType.REVIEW_STAGED, review)
+        await queue.process_next()
+
+        # The review only completes after its notify task is durable; the
+        # bridge is not called from inside the review.
+        review_task = await repo.get_task("t-1")
+        assert review_task is not None
+        assert review_task.status == TaskStatus.COMPLETED
+        context.bridge_client.notify_decision.assert_not_awaited()
+        [notify] = await _rejects(repo)
+        assert notify.status == TaskStatus.PENDING
+        assert notify.payload["delivery_key"] == decision_delivery_key(
+            "e-1", "promote"
+        )
+        stored = await repo.get_review_decision("e-1")
+        assert stored is not None
+        assert stored.notify_task_id == notify.id
+        assert stored.applied is True
+
+    @pytest.mark.asyncio
+    async def test_failed_decision_write_leaves_nothing(
+        self, repo: Repository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def boom(*args: object) -> None:
+            raise RuntimeError("audit insert failed")
+
+        monkeypatch.setattr(repo, "_insert_decision_log", boom)
+        with pytest.raises(RuntimeError):
+            await review_staged_entry(
+                ReviewPayload(entry_id="e-1"),
+                self._context(repo, "promote"),
+                task_id="t-1",
+            )
+
+        assert await _rejects(repo) == []
+        assert await self._decision_rows(repo) == 0
+
+    @pytest.mark.asyncio
+    async def test_recovered_review_resumes_without_llm_rerun(
+        self, repo: Repository
+    ) -> None:
+        first = self._context(repo, "reject")
+        await review_staged_entry(ReviewPayload(entry_id="e-1"), first, task_id="t-1")
+
+        # Crash after commit; the recovered run would have decided otherwise.
+        second = self._context(repo, "promote")
+        decision = await review_staged_entry(
+            ReviewPayload(entry_id="e-1"), second, task_id="t-1"
+        )
+
+        assert decision.decision == DecisionType.REJECT
+        second.llm_client.complete_json.assert_not_awaited()
+        second.knowledge_store_client.contribute_pattern.assert_not_awaited()
+        assert len(await _rejects(repo)) == 1
+        assert await self._decision_rows(repo) == 1
+
+    @pytest.mark.asyncio
+    async def test_resume_applies_unapplied_promote_once(
+        self, repo: Repository
+    ) -> None:
+        await repo.record_review_decision(
+            "t-1",
+            TestReviewNotifyFailure._decision().model_dump(mode="json"),
+            {"entry_id": "e-1", "decision": "promote", "reason": "r", "confidence": 1},
+        )
+        context = self._context(repo, "reject")
+
+        decision = await review_staged_entry(
+            ReviewPayload(entry_id="e-1"), context, task_id="t-1"
+        )
+        await review_staged_entry(
+            ReviewPayload(entry_id="e-1"), context, task_id="t-1"
+        )
+
+        assert decision.decision == DecisionType.PROMOTE
+        context.llm_client.complete_json.assert_not_awaited()
+        context.knowledge_store_client.contribute_pattern.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_second_decision_for_entry_is_refused(
+        self, repo: Repository
+    ) -> None:
+        base = TestReviewNotifyFailure._decision().model_dump(mode="json")
+        payload = {"entry_id": "e-1", "decision": "promote", "reason": "r"}
+        first = await repo.record_review_decision("t-1", base, payload)
+        second = await repo.record_review_decision(
+            "t-2", {**base, "decision": "reject"}, {**payload, "decision": "reject"}
+        )
+
+        assert second == first
+        assert len(await _rejects(repo)) == 1
+
+    @pytest.mark.asyncio
+    async def test_dlq_retry_of_notify_repoints_decision(
+        self, repo: Repository
+    ) -> None:
+        stored = await repo.record_review_decision(
+            "t-1",
+            TestReviewNotifyFailure._decision().model_dump(mode="json"),
+            {"entry_id": "e-1", "decision": "promote", "reason": "r", "confidence": 1},
+        )
+        notify = await repo.get_task(stored.notify_task_id)
+        assert notify is not None
+        await repo.move_to_dlq(notify, "bridge down")
+        [entry] = await repo.get_dlq_entries()
+
+        new_id = await repo.retry_from_dlq(entry.id)
+
+        refreshed = await repo.get_review_decision("e-1")
+        assert refreshed is not None
+        assert refreshed.notify_task_id == new_id
+
+    @pytest.mark.asyncio
+    async def test_notify_task_sends_stored_delivery_key(self) -> None:
+        bridge = AsyncMock()
+        bridge.notify_decision = AsyncMock(return_value=True)
+        payload = {
+            "entry_id": "e-1",
+            "decision": "reject",
+            "reason": "r",
+            "confidence": 1.0,
+            "delivery_key": "k-1",
+        }
+
+        await deliver_decision(payload, bridge)
+
+        assert bridge.notify_decision.await_args.kwargs == {"idempotency_key": "k-1"}
 
 
 class TestKeyNormalisation:

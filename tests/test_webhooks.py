@@ -374,6 +374,32 @@ class TestWebhookServer:
         assert response.status_code == 200
         assert response.json()["status"] == "error"
 
+    @pytest.mark.parametrize("message", ["database is locked", "database is busy"])
+    def test_dlq_retry_sqlite_busy_returns_503(
+        self, mock_daemon: MagicMock, message: str
+    ) -> None:
+        mock_daemon.repository = MagicMock()
+        mock_daemon.repository.retry_from_dlq = AsyncMock(
+            side_effect=sqlite3.OperationalError(message)
+        )
+        server = WebhookServer(mock_daemon)
+        with TestClient(server.app) as client:
+            response = client.post("/dlq/dlq-1/retry")
+
+        assert response.status_code == 503
+        assert response.headers["retry-after"] == "1"
+
+    def test_dlq_retry_other_sqlite_error_is_500(self, mock_daemon: MagicMock) -> None:
+        mock_daemon.repository = MagicMock()
+        mock_daemon.repository.retry_from_dlq = AsyncMock(
+            side_effect=sqlite3.OperationalError("no such table: dead_letter_queue")
+        )
+        server = WebhookServer(mock_daemon)
+        with TestClient(server.app, raise_server_exceptions=False) as client:
+            response = client.post("/dlq/dlq-1/retry")
+
+        assert response.status_code == 500
+
     def test_webhook_endpoint_no_handlers(self, mock_daemon: MagicMock) -> None:
         """Test webhook endpoint when handlers not initialized."""
         # Set task_queue to None so handlers won't be created

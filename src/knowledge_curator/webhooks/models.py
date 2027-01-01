@@ -118,6 +118,9 @@ class HealthResponse(BaseModel):
     queue: dict[str, Any] = Field(description="Queue statistics")
     uptime_seconds: float = Field(description="Daemon uptime in seconds")
     sdk_available: bool = Field(description="Whether claude-agent-sdk is installed")
+    worker: dict[str, Any] = Field(
+        default_factory=dict, description="Queue worker liveness and state"
+    )
 
 
 # DLQ Management Models

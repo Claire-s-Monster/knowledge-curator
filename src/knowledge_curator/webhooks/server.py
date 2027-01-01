@@ -43,6 +43,15 @@ def is_sqlite_busy(exc: sqlite3.OperationalError) -> bool:
     return "locked" in message or "busy" in message
 
 
+def database_busy() -> HTTPException:
+    """Retryable 503 for SQLite lock contention (nothing was written)."""
+    return HTTPException(
+        status_code=503,
+        detail="Database busy; retry later",
+        headers={"Retry-After": "1"},
+    )
+
+
 class WebhookServer:
     """FastAPI-based webhook server."""
 
@@ -229,11 +238,7 @@ class WebhookServer:
                 return self._internal_error(e)
             # Nothing was saved: answer retryably so the bridge redelivers.
             logger.warning(f"Database busy while handling webhook: {e}")
-            raise HTTPException(
-                status_code=503,
-                detail="Database busy; retry later",
-                headers={"Retry-After": "1"},
-            ) from e
+            raise database_busy() from e
 
         except Exception as e:
             return self._internal_error(e)
@@ -246,22 +251,27 @@ class WebhookServer:
             error="Internal server error",
         )
 
-    async def _health_check(self) -> HealthResponse:
-        """Perform health check.
+    async def _health_check(self, response: Response) -> HealthResponse:
+        """Perform health check (HTTP 503 when unhealthy).
 
         Returns:
             Health status response.
         """
         health = await self.daemon.health_check()
 
+        status = str(health["status"])
+        if status == "unhealthy":
+            response.status_code = 503
         queue_data = health.get("queue", {})
+        worker_data = health.get("worker", {})
         return HealthResponse(
-            status=str(health["status"]),
+            status=status,
             version=__version__,
-            database=str(health["database"]),
+            database=str(health.get("database", "unknown")),
             queue=queue_data if isinstance(queue_data, dict) else {},
             uptime_seconds=time.time() - self.start_time,
             sdk_available=bool(health.get("sdk_available", False)),
+            worker=worker_data if isinstance(worker_data, dict) else {},
         )
 
     async def _get_status(self) -> dict[str, Any]:
@@ -412,6 +422,11 @@ class WebhookServer:
                 status="error",
                 error=f"Duplicate review: learning already held by task {e.task_id}",
             )
+        except sqlite3.OperationalError as e:
+            if not is_sqlite_busy(e):
+                raise
+            logger.warning(f"Database busy while retrying DLQ entry: {e}")
+            raise database_busy() from e
 
         if new_task_id is None:
             return DLQRetryResponse(

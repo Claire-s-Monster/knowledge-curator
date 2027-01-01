@@ -17,6 +17,18 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+CONFLICT = 409
+
+
+def _conflict_error(response: httpx.Response) -> str | None:
+    """Return the JSON "error" code of a 409 response, if any."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    error = body.get("error") if isinstance(body, dict) else None
+    return error if isinstance(error, str) else None
+
 
 class StagedEntry(BaseModel):
     """A staged entry awaiting review."""
@@ -170,22 +182,46 @@ class KnowledgeBridgeClient:
                 return entry
         return None
 
-    async def notify_decision(self, decision: CurationDecision) -> bool:
+    async def notify_decision(
+        self, decision: CurationDecision, idempotency_key: str | None = None
+    ) -> bool:
         """Notify knowledge-bridge of curation decision.
+
+        A 409 "already_decided" means the bridge holds a decision for the
+        entry, so the delivery is done. A 409 "idempotency_conflict" means the
+        key was used for a different decision: it is logged and reported as a
+        failure, so the caller's bounded retry path ends in the DLQ.
 
         Args:
             decision: The curation decision made.
+            idempotency_key: Stable key sent as the Idempotency-Key header.
 
         Returns:
-            True if notification succeeded.
+            True if notification succeeded (or was already recorded).
         """
         client = await self._get_client()
+        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
 
         try:
             response = await client.post(
                 "/curator/decision",
                 json=decision.model_dump(),
+                headers=headers,
             )
+            if response.status_code == CONFLICT:
+                conflict = _conflict_error(response)
+                if conflict == "already_decided":
+                    logger.info(
+                        f"Bridge already decided entry {decision.entry_id}; "
+                        "delivery complete"
+                    )
+                    return True
+                if conflict == "idempotency_conflict":
+                    logger.error(
+                        "decision_idempotency_conflict "
+                        f"entry_id={decision.entry_id} key={idempotency_key}"
+                    )
+                    return False
             response.raise_for_status()
             return True
 

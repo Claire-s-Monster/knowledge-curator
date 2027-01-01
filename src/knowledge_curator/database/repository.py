@@ -14,8 +14,10 @@ commits another coroutine's partial work (including on cancellation).
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import sqlite3
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -34,8 +36,9 @@ from knowledge_curator.core.models import (
     TaskType,
 )
 
-# Schema version for migrations
-SCHEMA_VERSION = 1
+# Schema version for migrations. 2: claim columns, legacy trigger drop,
+# claim entry_id backfill and review reconciliation (run once).
+SCHEMA_VERSION = 2
 
 SCHEMA_SQL = """
 -- Schema version tracking
@@ -103,6 +106,27 @@ CREATE TABLE IF NOT EXISTS review_dedupe (
     entry_id TEXT
 );
 
+-- One persisted curation decision per staged entry. It is written in the
+-- same transaction as its notify_decision task, so a recovered review
+-- resumes from it instead of re-running the LLM.
+CREATE TABLE IF NOT EXISTS review_decisions (
+    entry_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    review JSON NOT NULL,
+    merge_with TEXT,
+    notify_task_id TEXT NOT NULL,
+    applied_at TIMESTAMP,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Single-worker lease per database (owner id plus expiry, renewed by a
+-- heartbeat). Only the holder may run or recover tasks.
+CREATE TABLE IF NOT EXISTS worker_lease (
+    name TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    expires_at REAL NOT NULL
+);
+
 -- Indexes for efficient queries
 CREATE INDEX IF NOT EXISTS idx_task_status ON task_queue(status);
 CREATE INDEX IF NOT EXISTS idx_task_priority ON task_queue(priority, created_at);
@@ -123,6 +147,8 @@ DROP_LEGACY_TRIGGER_SQL = "DROP TRIGGER IF EXISTS trg_task_claims_review_dedupe"
 
 DEFAULT_REVIEW_SOURCE = "session-intelligence"
 SUPERSEDED_PREFIX = "superseded: duplicate review of task"
+WORKER_LEASE = "task_queue"
+ABANDONED_ERROR = "abandoned while processing"
 
 
 @dataclass(frozen=True)
@@ -131,6 +157,22 @@ class Claim:
 
     task_id: str
     entry_id: str | None
+
+
+@dataclass(frozen=True)
+class StoredDecision:
+    """The persisted curation decision of a staged entry."""
+
+    entry_id: str
+    task_id: str
+    review: dict[str, Any]
+    merge_with: str | None
+    notify_task_id: str
+    applied: bool
+
+
+class LeaseLostError(Exception):
+    """This worker does not hold the queue lease."""
 
 
 class ClaimConflictError(Exception):
@@ -168,6 +210,12 @@ def reject_notice_key(entry_id: str) -> str:
     return json.dumps(["reject", entry_id.strip()])
 
 
+def decision_delivery_key(entry_id: str, decision: str) -> str:
+    """Stable idempotency key of one decision delivery for an entry."""
+    raw = json.dumps([entry_id, decision]).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
 def duplicate_reject_payload(
     entry_id: str, original_entry_id: str, content_id: object
 ) -> dict[str, Any]:
@@ -179,6 +227,7 @@ def duplicate_reject_payload(
             f"duplicate of staged entry {original_entry_id} (learning {content_id})"
         ),
         "confidence": 1.0,
+        "delivery_key": decision_delivery_key(entry_id, "reject"),
     }
 
 
@@ -284,26 +333,35 @@ class Repository:
     # -------------------------------------------------------------------------
 
     async def _init_schema(self) -> None:
-        """Create the schema, then migrate and reconcile in one write txn.
+        """Create the schema, then run pending versioned migrations once.
 
-        BEGIN IMMEDIATE serializes the column checks and ALTERs across
-        connections; a concurrent "duplicate column" is tolerated too.
+        The version check, migrations and version bump are one BEGIN
+        IMMEDIATE transaction, so concurrent connections serialize and only
+        the first runs a migration; later starts skip it entirely.
         """
         await self.conn.executescript(SCHEMA_SQL)
         async with self._write() as conn:
             cursor = await conn.execute(
-                "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1"
+                "SELECT COALESCE(MAX(version), 0) AS version FROM schema_version"
             )
-            if await cursor.fetchone() is None:
-                await conn.execute(
-                    "INSERT INTO schema_version (version) VALUES (?)",
-                    (SCHEMA_VERSION,),
-                )
-            for table, column, ddl in COLUMN_MIGRATIONS:
-                await self._add_column(conn, table, column, ddl)
-            await conn.execute(DROP_LEGACY_TRIGGER_SQL)
-            await self._backfill_claim_entry_ids(conn)
-            await self._reconcile_reviews(conn)
+            row = await cursor.fetchone()
+            current = int(row["version"]) if row else 0
+            if current >= SCHEMA_VERSION:
+                return
+            if current < 2:
+                await self._migrate_v2(conn)
+            await conn.execute(
+                "INSERT OR IGNORE INTO schema_version (version) VALUES (?)",
+                (SCHEMA_VERSION,),
+            )
+
+    async def _migrate_v2(self, conn: aiosqlite.Connection) -> None:
+        """Add claim columns, drop the legacy trigger, backfill, reconcile."""
+        for table, column, ddl in COLUMN_MIGRATIONS:
+            await self._add_column(conn, table, column, ddl)
+        await conn.execute(DROP_LEGACY_TRIGGER_SQL)
+        await self._backfill_claim_entry_ids(conn)
+        await self._reconcile_reviews(conn)
 
     @staticmethod
     async def _add_column(
@@ -500,15 +558,85 @@ class Repository:
             row = await cursor.fetchone()
         return self._row_to_task(row) if row else None
 
-    async def get_tasks_by_status(self, status: TaskStatus) -> list[QueuedTask]:
-        """Get all tasks in a status, oldest first."""
-        async with self._read() as conn:
+    # -------------------------------------------------------------------------
+    # Worker lease (one worker per database)
+    # -------------------------------------------------------------------------
+
+    async def acquire_worker_lease(self, owner: str, ttl: float) -> bool:
+        """Take the worker lease if it is free, expired or already ours.
+
+        Args:
+            owner: Unique id of the acquiring worker.
+            ttl: Seconds until the lease expires unless renewed.
+
+        Returns:
+            True if owner now holds the lease.
+        """
+        now = time.time()
+        async with self._write() as conn:
             cursor = await conn.execute(
-                "SELECT * FROM task_queue WHERE status = ? ORDER BY created_at ASC",
-                (status.value,),
+                "INSERT INTO worker_lease (name, owner, expires_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, "
+                "expires_at = excluded.expires_at "
+                "WHERE worker_lease.owner = excluded.owner "
+                "OR worker_lease.expires_at < ? "
+                "RETURNING owner",
+                (WORKER_LEASE, owner, now + ttl, now),
             )
-            rows = await cursor.fetchall()
-        return [self._row_to_task(row) for row in rows]
+            rows = list(await cursor.fetchall())
+        return bool(rows)
+
+    async def renew_worker_lease(self, owner: str, ttl: float) -> bool:
+        """Extend owner's lease; False if another worker has taken it."""
+        async with self._write() as conn:
+            cursor = await conn.execute(
+                "UPDATE worker_lease SET expires_at = ? WHERE name = ? AND owner = ? "
+                "RETURNING owner",
+                (time.time() + ttl, WORKER_LEASE, owner),
+            )
+            rows = list(await cursor.fetchall())
+        return bool(rows)
+
+    async def release_worker_lease(self, owner: str) -> None:
+        """Give up owner's lease (no-op if another worker holds it)."""
+        async with self._write() as conn:
+            await conn.execute(
+                "DELETE FROM worker_lease WHERE name = ? AND owner = ?",
+                (WORKER_LEASE, owner),
+            )
+
+    @staticmethod
+    async def _holds_lease(conn: aiosqlite.Connection, owner: str) -> bool:
+        cursor = await conn.execute(
+            "SELECT 1 FROM worker_lease WHERE name = ? AND owner = ? "
+            "AND expires_at >= ?",
+            (WORKER_LEASE, owner, time.time()),
+        )
+        return await cursor.fetchone() is not None
+
+    async def recover_abandoned_tasks(self, owner: str, max_attempts: int) -> int:
+        """Return tasks stranded in 'processing' to the retry path.
+
+        Runs only for the live lease holder: a task can be processing only
+        under a lease, and owner could take the lease only once the previous
+        holder's expired, so every processing task belongs to a dead worker.
+        Each counts as a failed attempt (pending or DLQ, decided atomically
+        per task); dedupe claims are untouched.
+
+        Raises:
+            LeaseLostError: owner does not hold a live lease.
+        """
+        async with self._write() as conn:
+            if not await self._holds_lease(conn, owner):
+                raise LeaseLostError(f"worker {owner} does not hold the queue lease")
+            cursor = await conn.execute(
+                "SELECT * FROM task_queue WHERE status = 'processing' "
+                "ORDER BY created_at ASC"
+            )
+            abandoned = [self._row_to_task(row) for row in await cursor.fetchall()]
+            for task in abandoned:
+                await self._fail_task(conn, task, ABANDONED_ERROR, max_attempts)
+        return len(abandoned)
 
     async def get_task(self, task_id: str) -> QueuedTask | None:
         """Get a specific task by ID.
@@ -585,6 +713,39 @@ class Repository:
             rows = list(await cursor.fetchall())
         return int(rows[0]["retry_count"]) if rows else 0
 
+    async def fail_task(
+        self, task: QueuedTask, error: str, max_attempts: int
+    ) -> tuple[int, bool]:
+        """Record a failed attempt and choose pending or DLQ atomically.
+
+        Returns:
+            (new retry count, True if the task moved to the DLQ).
+        """
+        async with self._write() as conn:
+            return await self._fail_task(conn, task, error, max_attempts)
+
+    async def _fail_task(
+        self,
+        conn: aiosqlite.Connection,
+        task: QueuedTask,
+        error: str,
+        max_attempts: int,
+    ) -> tuple[int, bool]:
+        cursor = await conn.execute(
+            "UPDATE task_queue SET retry_count = retry_count + 1, "
+            "status = 'pending', error_message = ? WHERE id = ? "
+            "RETURNING retry_count",
+            (error, task.id),
+        )
+        rows = list(await cursor.fetchall())
+        if not rows:
+            return 0, False
+        count = int(rows[0]["retry_count"])
+        if count < max_attempts:
+            return count, False
+        await self._move_to_dlq(conn, task, error)
+        return count, True
+
     async def get_pending_count(self) -> int:
         """Get count of pending tasks.
 
@@ -627,21 +788,27 @@ class Repository:
             error_message: Final error message.
         """
         async with self._write() as conn:
-            await conn.execute(
-                """
-                INSERT INTO dead_letter_queue
-                    (id, original_task_id, task_type, payload, error_message)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    str(uuid.uuid4()),
-                    task.id,
-                    task.task_type.value,
-                    json.dumps(task.payload),
-                    error_message,
-                ),
-            )
-            await conn.execute("DELETE FROM task_queue WHERE id = ?", (task.id,))
+            await self._move_to_dlq(conn, task, error_message)
+
+    @staticmethod
+    async def _move_to_dlq(
+        conn: aiosqlite.Connection, task: QueuedTask, error_message: str
+    ) -> None:
+        await conn.execute(
+            """
+            INSERT INTO dead_letter_queue
+                (id, original_task_id, task_type, payload, error_message)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                str(uuid.uuid4()),
+                task.id,
+                task.task_type.value,
+                json.dumps(task.payload),
+                error_message,
+            ),
+        )
+        await conn.execute("DELETE FROM task_queue WHERE id = ?", (task.id,))
 
     async def get_dlq_count(self) -> int:
         """Get count of tasks in dead letter queue.
@@ -753,6 +920,11 @@ class Repository:
             )
             key = await self._transfer_claim(conn, entry, task.id)
             await self._insert_task(conn, task, key)
+            await conn.execute(
+                "UPDATE review_decisions SET notify_task_id = ? "
+                "WHERE notify_task_id = ?",
+                (task.id, entry.original_task_id),
+            )
             await conn.execute("DELETE FROM dead_letter_queue WHERE id = ?", (dlq_id,))
         return task.id
 
@@ -874,13 +1046,8 @@ class Repository:
             tokens_output: Output tokens generated.
         """
         async with self._write() as conn:
-            await conn.execute(
-                """
-                INSERT INTO decision_log
-                    (task_id, entry_id, decision, confidence, reason,
-                     model_used, tokens_input, tokens_output)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+            await self._insert_decision_log(
+                conn,
                 (
                     task_id,
                     entry_id,
@@ -891,6 +1058,113 @@ class Repository:
                     tokens_input,
                     tokens_output,
                 ),
+            )
+
+    @staticmethod
+    async def _insert_decision_log(
+        conn: aiosqlite.Connection, values: tuple[object, ...]
+    ) -> None:
+        await conn.execute(
+            """
+            INSERT INTO decision_log
+                (task_id, entry_id, decision, confidence, reason,
+                 model_used, tokens_input, tokens_output)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            values,
+        )
+
+    # -------------------------------------------------------------------------
+    # Review decisions (one per entry, written with its notify task)
+    # -------------------------------------------------------------------------
+
+    async def get_review_decision(self, entry_id: str) -> StoredDecision | None:
+        """Return the persisted decision for a staged entry, if any."""
+        async with self._read() as conn:
+            return await self._fetch_decision(conn, entry_id)
+
+    @staticmethod
+    async def _fetch_decision(
+        conn: aiosqlite.Connection, entry_id: str
+    ) -> StoredDecision | None:
+        cursor = await conn.execute(
+            "SELECT * FROM review_decisions WHERE entry_id = ?", (entry_id,)
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return StoredDecision(
+            entry_id=row["entry_id"],
+            task_id=row["task_id"],
+            review=json.loads(row["review"]),
+            merge_with=row["merge_with"],
+            notify_task_id=row["notify_task_id"],
+            applied=row["applied_at"] is not None,
+        )
+
+    async def record_review_decision(
+        self,
+        task_id: str,
+        review: dict[str, Any],
+        notify_payload: dict[str, Any],
+        merge_with: str | None = None,
+    ) -> StoredDecision:
+        """Persist an entry's decision, its audit row and its notify task.
+
+        One transaction: either all three rows commit or none do. An entry
+        has at most one decision (primary key); when one already exists it
+        is returned unchanged and nothing is written, so a re-run review can
+        never enqueue a second or conflicting decision.
+
+        Args:
+            task_id: Review task that made the decision.
+            review: ReviewDecision as JSON-compatible dict (has entry_id).
+            notify_payload: notify_decision task payload for the bridge.
+            merge_with: Knowledge-store entry a merge decision targets.
+
+        Returns:
+            The entry's persisted decision.
+        """
+        entry_id = str(review["entry_id"])
+        async with self._write() as conn:
+            existing = await self._fetch_decision(conn, entry_id)
+            if existing is not None:
+                return existing
+            notify = QueuedTask(
+                id=str(uuid.uuid4()),
+                task_type=TaskType.NOTIFY_DECISION,
+                priority=TaskPriority.HIGH,
+                payload=notify_payload,
+            )
+            await self._insert_task(conn, notify)
+            await conn.execute(
+                "INSERT INTO review_decisions "
+                "(entry_id, task_id, review, merge_with, notify_task_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (entry_id, task_id, json.dumps(review), merge_with, notify.id),
+            )
+            await self._insert_decision_log(
+                conn,
+                (
+                    task_id,
+                    entry_id,
+                    review.get("decision"),
+                    review.get("confidence"),
+                    review.get("reason"),
+                    review.get("model_used"),
+                    review.get("tokens_input"),
+                    review.get("tokens_output"),
+                ),
+            )
+        return StoredDecision(entry_id, task_id, review, merge_with, notify.id, False)
+
+    async def mark_decision_applied(self, entry_id: str) -> None:
+        """Record that the decision's knowledge-store action has run."""
+        async with self._write() as conn:
+            await conn.execute(
+                "UPDATE review_decisions SET applied_at = ? "
+                "WHERE entry_id = ? AND applied_at IS NULL",
+                (datetime.now(UTC).isoformat(), entry_id),
             )
 
     # -------------------------------------------------------------------------

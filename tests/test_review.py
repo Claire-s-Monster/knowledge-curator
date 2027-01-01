@@ -614,9 +614,9 @@ class TestReviewDecisionLogPersistence:
         review_context: ReviewContext,
         repository: Repository,
     ) -> None:
-        """A repository whose log_decision raises must not propagate: the
-        curation decision has already succeeded and must not be undone by
-        an audit-write failure.
+        """The review path no longer uses the best-effort log_decision: the
+        audit row commits in the same transaction as the persisted decision
+        and its notify task, so a broken log_decision cannot affect it.
         """
         review_context.repository = repository
         review_context.bridge_client.get_staged_entry.return_value = (
@@ -645,3 +645,5 @@ class TestReviewDecisionLogPersistence:
         )
 
         assert decision.decision == DecisionType.PROMOTE
+        cursor = await repository.conn.execute("SELECT task_id FROM decision_log")
+        assert [row["task_id"] for row in await cursor.fetchall()] == ["task-fail"]

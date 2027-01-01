@@ -76,6 +76,7 @@ class CuratorDaemon:
         self._uvicorn_server: uvicorn.Server | None = None
         self._shutdown_event = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
+        self._queue_task: asyncio.Task[None] | None = None
         self._is_shutting_down = False
         self._shutdown_start_time: float | None = None
 
@@ -118,7 +119,8 @@ class CuratorDaemon:
         self._register_task_handlers()
 
         # Start background tasks
-        self._tasks.append(asyncio.create_task(self._run_queue_processor()))
+        self._queue_task = asyncio.create_task(self._run_queue_processor())
+        self._tasks.append(self._queue_task)
 
         # Start webhook server
         self._tasks.append(asyncio.create_task(self._run_webhook_server()))
@@ -455,6 +457,16 @@ class CuratorDaemon:
         """Wait until shutdown is complete."""
         await self._shutdown_event.wait()
 
+    def _worker_status(self) -> dict[str, object]:
+        """Report whether the queue worker task is alive and processing."""
+        alive = self._queue_task is not None and not self._queue_task.done()
+        ready = alive and self.task_queue is not None and self.task_queue.is_ready
+        return {
+            "alive": alive,
+            "ready": ready,
+            "state": self.task_queue.worker_state if self.task_queue else "absent",
+        }
+
     async def health_check(self) -> dict[str, object]:
         """Perform health check.
 
@@ -494,6 +506,12 @@ class CuratorDaemon:
             except Exception as e:
                 status["queue"] = {"error": str(e)}
                 status["status"] = "unhealthy"
+
+        # Check the worker: webhooks are only useful if something drains them
+        worker = self._worker_status()
+        status["worker"] = worker
+        if not worker["ready"]:
+            status["status"] = "unhealthy"
 
         # Check LLM client
         if self.llm_client:
