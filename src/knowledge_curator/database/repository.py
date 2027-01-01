@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import aiosqlite
+from loguru import logger
 
 from knowledge_curator.core.models import (
     DeadLetterEntry,
@@ -676,10 +677,24 @@ class Repository:
                 none) counts as local: the first restart after the upgrade
                 never waits behind the dead pre-upgrade owner.
 
+        Multi-host deployments are unsupported: the process lock (flock) is
+        host-local, so the empty-host takeover above cannot see a live
+        worker on another host. A lease recorded for a foreign host is only
+        logged as a warning; it is still respected until it expires.
+
         Returns:
             The new lease generation, or None if another worker holds it.
         """
         async with self._write() as conn:
+            cursor = await conn.execute(
+                "SELECT host FROM worker_lease WHERE name = ?", (WORKER_LEASE,)
+            )
+            current = await cursor.fetchone()
+            if current is not None and current["host"] not in ("", host):
+                logger.warning(
+                    f"Queue lease is recorded for host {current['host']!r}, not "
+                    f"{host!r}; multi-host deployments are unsupported"
+                )
             now = time.time()
             cursor = await conn.execute(
                 "INSERT INTO worker_lease (name, owner, expires_at, generation, host) "

@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from knowledge_curator.clients import KnowledgeBridgeClient, StagedEntry
+from knowledge_curator.clients.knowledge_store import AmbiguousEntryMatchError
 from knowledge_curator.config import Settings
 from knowledge_curator.core.models import (
     QueuedTask,
@@ -221,25 +222,66 @@ class TestLegacyFallbackNotifies:
         )
         assert await _notify_tasks(repo) == []
 
-    @pytest.mark.asyncio
-    async def test_unmatched_legacy_promote_is_never_created(
-        self, repo: Repository
-    ) -> None:
+    async def _legacy_promote(self, repo: Repository) -> None:
         await repo.enqueue_task(
             _task("r-1", TaskType.REVIEW_STAGED, REVIEW_PAYLOAD, TaskStatus.PROCESSING)
         )
         await repo.enqueue_task(_legacy_notify("n-1", "promote"))
         await _upgrade_from_v1(repo)
 
+    @pytest.mark.asyncio
+    async def test_confirmed_absent_legacy_promote_is_created_once_with_marker(
+        self, repo: Repository
+    ) -> None:
+        """r7 MEDIUM migrations.py:175: a promotion that never landed."""
+        await self._legacy_promote(repo)
+
         context = _context(repo)
+        await review_staged_entry(ReviewPayload(entry_id="e-1"), context, "r-1")
+
+        store = context.knowledge_store_client
+        store.contribute_pattern.assert_awaited_once()
+        metadata = store.contribute_pattern.await_args.kwargs["metadata"]
+        assert metadata["source_session"].startswith("curator-op:")
+        stored = await repo.get_review_decision("e-1")
+        assert stored is not None
+        assert stored.applied is True
+        assert stored.store_ref == "ks-9"
+        [notify] = await _notify_tasks(repo)
+        assert notify.payload["decision"] == "promote"
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_legacy_match_needs_repair(self, repo: Repository) -> None:
+        await self._legacy_promote(repo)
+
+        context = _context(repo)
+        store = context.knowledge_store_client
+        store.find_entry_by_content = AsyncMock(
+            side_effect=AmbiguousEntryMatchError("2 active store entries match")
+        )
         with pytest.raises(ValueError, match="needs repair"):
             await review_staged_entry(ReviewPayload(entry_id="e-1"), context, "r-1")
 
-        context.knowledge_store_client.contribute_pattern.assert_not_awaited()
+        store.contribute_pattern.assert_not_awaited()
         stored = await repo.get_review_decision("e-1")
         assert stored is not None
         assert stored.applied is False
         assert await _notify_tasks(repo) == []
+
+    @pytest.mark.asyncio
+    async def test_legacy_lookup_error_never_creates(self, repo: Repository) -> None:
+        await self._legacy_promote(repo)
+
+        context = _context(repo)
+        store = context.knowledge_store_client
+        store.find_entry_by_content = AsyncMock(side_effect=httpx.ConnectError("down"))
+        with pytest.raises(httpx.ConnectError):
+            await review_staged_entry(ReviewPayload(entry_id="e-1"), context, "r-1")
+
+        store.contribute_pattern.assert_not_awaited()
+        stored = await repo.get_review_decision("e-1")
+        assert stored is not None
+        assert stored.applied is False
 
     @pytest.mark.asyncio
     async def test_finished_review_is_left_alone(self, repo: Repository) -> None:

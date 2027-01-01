@@ -115,8 +115,8 @@ def legacy_action(
 
     A legacy promote becomes a legacy_promote action: the old code may
     already have created the store entry without an operation marker, so it
-    is matched by content and never created automatically (see
-    core.store_actions.LEGACY_PROMOTE).
+    is matched by content first and created (with the marker) only when
+    confirmed absent (see core.store_actions.LEGACY_PROMOTE).
     """
     decision = review.get("decision")
     if decision == "promote":

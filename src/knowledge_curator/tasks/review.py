@@ -22,6 +22,7 @@ from knowledge_curator.clients import (
     KnowledgeStoreClient,
     StagedEntry,
 )
+from knowledge_curator.clients.knowledge_store import AmbiguousEntryMatchError
 from knowledge_curator.config import Settings
 from knowledge_curator.core.models import DecisionType, ReviewDecision
 from knowledge_curator.core.store_actions import (
@@ -192,6 +193,12 @@ def _superseded_reason(entry: StagedEntry, payload: ReviewPayload) -> str | None
             )
         return None
     if payload.content is None:
+        # Known residual: a task queued without a content snapshot (and no
+        # bridge revision) cannot detect a reopened or re-staged entry, so it
+        # reviews the current content under its queued revision. No reopen
+        # or re-stage flow exists in the bridge today; when one is added the
+        # bridge will send `revision` (knowledge-bridge#21), which the check
+        # above compares.
         return None
     if content_fingerprint(entry.content) != content_fingerprint(payload.content):
         return (
@@ -590,34 +597,48 @@ async def _promote_to_knowledge_store(
 async def _match_legacy_promotion(
     action: dict[str, Any], context: ReviewContext
 ) -> str:
-    """Resolve a pre-v3 promotion to the store entry it created; never create.
+    """Resolve a pre-v3 promotion to its store entry; create it once if absent.
 
-    The old code tagged no operation marker, so a crash after its store
-    write left an entry indistinguishable from "not promoted yet" by
-    marker. The entry is matched by its exact title and description; any
-    miss is ambiguous and raises for manual repair (the review ends in the
-    DLQ), so a duplicate is never created.
+    The old code tagged no operation marker, so an entry it created is
+    matched by marker first, then by exact active title and description.
+    When both lookups succeeded and found nothing, the store is confirmed
+    reachable and the promotion never landed: it is created once, with
+    the operation marker, so a replay finds it by marker. A lookup error
+    propagates (retried); only an ambiguous match needs manual repair.
 
     Raises:
-        ValueError: No exact match was found (needs repair).
+        ValueError: Several active entries match (needs repair).
+        RuntimeError: The store did not accept the promotion.
     """
     entry_id = action["entry_id"]
     store = context.knowledge_store_client
     existing = await store.find_entry_by_source_session(
         operation_marker(action["operation_id"])
     )
-    if not existing:
-        metadata = action["metadata"]
+    if existing:
+        return existing
+    metadata = action["metadata"]
+    try:
         existing = await store.find_entry_by_content(
             str(metadata.get("title", "")), str(metadata.get("description", ""))
         )
-    if not existing:
+    except AmbiguousEntryMatchError as e:
         raise ValueError(
-            f"needs repair: legacy promotion of {entry_id} may already be in "
-            "the store without an operation marker; verify and promote manually"
-        )
-    logger.info(f"Legacy promotion of {entry_id} matched store entry {existing}")
-    return existing
+            f"needs repair: legacy promotion of {entry_id} is ambiguous ({e}); "
+            "verify and promote manually"
+        ) from e
+    if existing:
+        logger.info(f"Legacy promotion of {entry_id} matched store entry {existing}")
+        return existing
+    pattern_id = await store.contribute_pattern(
+        document=action["document"],
+        metadata=action["metadata"],
+        project_id=action.get("project_id"),
+    )
+    if not pattern_id:
+        raise RuntimeError(f"Knowledge store did not accept promotion of {entry_id}")
+    logger.info(f"Legacy promotion of {entry_id} was absent; created {pattern_id}")
+    return pattern_id
 
 
 async def _merge_with_existing(action: dict[str, Any], context: ReviewContext) -> str:

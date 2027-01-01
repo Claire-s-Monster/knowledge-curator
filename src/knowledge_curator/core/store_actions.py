@@ -19,9 +19,10 @@ MERGE = "merge"
 # the review ends in the DLQ for manual repair instead of notifying the bridge.
 NEEDS_REPAIR = "needs_repair"
 # A promotion adopted from a pre-v3 database. Its store entry (if the old
-# code created one) carries no operation marker, so it is never created
-# automatically: it is matched against existing store content, and a miss
-# ends in the DLQ for manual repair instead of risking a duplicate.
+# code created one) carries no operation marker, so it is matched against
+# active store content first; only a confirmed miss (both lookups
+# succeeded) creates it once, with the marker. An ambiguous match ends in
+# the DLQ for manual repair.
 LEGACY_PROMOTE = "legacy_promote"
 OPERATION_MARKER_PREFIX = "curator-op:"
 
@@ -98,13 +99,21 @@ def legacy_promote_action(
     return {**action, "kind": LEGACY_PROMOTE}
 
 
-def content_fingerprint(content: dict[str, Any]) -> str:
-    """Stable digest of the content fields a store action is built from.
+FINGERPRINT_FIELDS = ("pattern", "problem", "solution", "type", "project_id")
 
-    Usage counters (success_count, last_used, ...) are left out, so a
-    learning that was merely used again keeps its fingerprint.
+
+def content_fingerprint(content: dict[str, Any]) -> str:
+    """Stable digest of the semantically relevant content fields.
+
+    Only the text fields (pattern, problem, solution), the type, the
+    project and the tags (as a sorted set) count. Usage counters,
+    timestamps and context are left out: context is a dict rendered in
+    insertion order and changes on use, so it must not mark a learning as
+    re-staged.
     """
-    parts = [build_document(content), content.get("type"), content.get("project_id")]
+    parts: dict[str, Any] = {f: content.get(f) for f in FINGERPRINT_FIELDS}
+    tags = content.get("tags") or []
+    parts["tags"] = sorted({str(t) for t in tags}) if isinstance(tags, list) else tags
     raw = json.dumps(parts, sort_keys=True, default=str).encode()
     return hashlib.sha256(raw).hexdigest()
 

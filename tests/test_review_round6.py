@@ -12,9 +12,11 @@ from unittest.mock import AsyncMock
 import pytest
 
 from knowledge_curator.clients import KnowledgeStoreClient, StagedEntry
+from knowledge_curator.clients.knowledge_store import AmbiguousEntryMatchError
 from knowledge_curator.config import Settings
 from knowledge_curator.core.models import QueuedTask, TaskPriority, TaskStatus, TaskType
 from knowledge_curator.core.queue import TaskQueue
+from knowledge_curator.core.store_actions import content_fingerprint
 from knowledge_curator.database.repository import Fence, LeaseLostError, Repository
 from knowledge_curator.llm.client import LLMUsage
 from knowledge_curator.tasks.notify import deliver_decision
@@ -402,3 +404,139 @@ class TestLegacyStoreLookup:
 
         assert await client.find_entry_by_content("t", "s") == "ks-3"
         assert await client.find_entry_by_content("t", "other") is None
+
+    @pytest.mark.asyncio
+    async def test_inactive_entries_never_match(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """r7 MEDIUM knowledge_store.py:467: archived is no proof of promotion."""
+        client = KnowledgeStoreClient()
+        listed = {
+            "entries": [
+                {"id": f"ks-{s}", "problem_pattern": "t", "solution": "s", "status": s}
+                for s in ("archived", "deleted", "obsolete", "superseded")
+            ]
+        }
+        execute = AsyncMock(side_effect=[listed, {"results": []}])
+        monkeypatch.setattr(client, "_execute_tool", execute)
+
+        assert await client.find_entry_by_content("t", "s") is None
+
+    @pytest.mark.asyncio
+    async def test_listed_match_survives_search_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """r7 MEDIUM knowledge_store.py:459: search is only a fallback."""
+        client = KnowledgeStoreClient()
+        listed = {"entries": [{"id": "ks-1", "problem_pattern": "t", "solution": "s"}]}
+        execute = AsyncMock(side_effect=[listed, RuntimeError("search down")])
+        monkeypatch.setattr(client, "_execute_tool", execute)
+
+        assert await client.find_entry_by_content("t", "s") == "ks-1"
+        assert execute.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_search_failure_without_a_listed_match_propagates(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = KnowledgeStoreClient()
+        execute = AsyncMock(side_effect=[{"entries": []}, RuntimeError("down")])
+        monkeypatch.setattr(client, "_execute_tool", execute)
+
+        with pytest.raises(RuntimeError, match="down"):
+            await client.find_entry_by_content("t", "s")
+
+    @pytest.mark.asyncio
+    async def test_two_active_matches_are_ambiguous(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = KnowledgeStoreClient()
+        listed = {
+            "entries": [
+                {"id": i, "problem_pattern": "t", "solution": "s"}
+                for i in ("ks-1", "ks-2", "ks-1")
+            ]
+        }
+        monkeypatch.setattr(client, "_execute_tool", AsyncMock(return_value=listed))
+
+        with pytest.raises(AmbiguousEntryMatchError):
+            await client.find_entry_by_content("t", "s")
+
+
+class TestFingerprintStability:
+    """r7 MEDIUM store_actions.py:107: only semantic changes supersede."""
+
+    SNAPSHOT = {
+        **CONTENT,
+        "type": "debugging",
+        "tags": ["a", "b"],
+        "context": {"tool": "pixi", "os": "linux"},
+    }
+
+    def test_reordered_or_volatile_context_keeps_the_fingerprint(self) -> None:
+        fetched = {
+            "tags": ["b", "a", "a"],
+            "context": {"os": "linux", "tool": "pixi", "last_used": "2027-01-01"},
+            "type": "debugging",
+            "solution": "s",
+            "pattern": "p",
+            "success_count": 4,
+        }
+        assert content_fingerprint(fetched) == content_fingerprint(self.SNAPSHOT)
+
+    def test_changed_title_or_content_changes_the_fingerprint(self) -> None:
+        base = content_fingerprint(self.SNAPSHOT)
+        assert content_fingerprint({**self.SNAPSHOT, "pattern": "p2"}) != base
+        assert content_fingerprint({**self.SNAPSHOT, "solution": "s2"}) != base
+        assert content_fingerprint({**self.SNAPSHOT, "tags": ["a", "c"]}) != base
+
+    @pytest.mark.asyncio
+    async def test_reordered_context_review_is_not_superseded(
+        self, repo: Repository, queue: TaskQueue
+    ) -> None:
+        entry = StagedEntry(
+            id="e-1",
+            source="session-intelligence",
+            content={**self.SNAPSHOT, "context": {"os": "linux", "tool": "pixi"}},
+        )
+        _, store = await TestSupersededRevision()._run(
+            repo, queue, entry, self.SNAPSHOT
+        )
+        assert len(store.creates) == 1
+        task = await repo.get_task("r-1")
+        assert task is not None
+        assert task.status == TaskStatus.COMPLETED
+
+    @pytest.mark.asyncio
+    async def test_changed_title_review_is_superseded(
+        self, repo: Repository, queue: TaskQueue
+    ) -> None:
+        entry = StagedEntry(
+            id="e-1",
+            source="session-intelligence",
+            content={**self.SNAPSHOT, "pattern": "retitled"},
+        )
+        suite = TestSupersededRevision()
+        context, store = await suite._run(repo, queue, entry, self.SNAPSHOT)
+        await suite._assert_superseded(repo, context, store)
+
+
+class TestReopenWithoutSnapshot:
+    """Residual (knowledge-bridge#21): no snapshot and no bridge revision."""
+
+    @pytest.mark.asyncio
+    async def test_current_content_is_reviewed_under_the_queued_revision(
+        self, repo: Repository, queue: TaskQueue
+    ) -> None:
+        entry = StagedEntry(
+            id="e-1",
+            source="session-intelligence",
+            content={"pattern": "p", "solution": "rewritten"},
+        )
+        _, store = await TestSupersededRevision()._run(repo, queue, entry, None)
+        # Pinned current behaviour: not detectable without `revision`.
+        assert len(store.creates) == 1
+        assert "rewritten" in store.creates[0]["document"]
+        stored = await repo.get_review_decision("e-1")
+        assert stored is not None
+        assert stored.revision == 1

@@ -45,6 +45,33 @@ class SearchResult(BaseModel):
     similarity_score: float = Field(ge=0.0, le=1.0)
 
 
+# Entry statuses that never prove a promotion happened.
+INACTIVE_STATUSES = frozenset({"archived", "deleted", "obsolete", "superseded"})
+
+
+class AmbiguousEntryMatchError(ValueError):
+    """More than one active store entry matches a content lookup."""
+
+
+def _exact_matches(
+    candidates: list[Any], problem_pattern: str, solution: str
+) -> list[str]:
+    """Distinct ids of active entries with exactly this problem and solution."""
+    found: list[str] = []
+    for entry_data in candidates:
+        if (
+            isinstance(entry_data, dict)
+            and entry_data.get("problem_pattern") == problem_pattern
+            and entry_data.get("solution") == solution
+            and entry_data.get("id")
+            and str(entry_data.get("status") or "active").lower()
+            not in INACTIVE_STATUSES
+            and str(entry_data["id"]) not in found
+        ):
+            found.append(str(entry_data["id"]))
+    return found
+
+
 class KnowledgeStoreClient:
     """Async HTTP client for Knowledge Store MCP server.
 
@@ -440,9 +467,12 @@ class KnowledgeStoreClient:
         """Return the id of an entry with exactly this problem and solution.
 
         Used for promotions made before operation markers existed: the
-        exact-title filter and a semantic search by title are both tried and
-        every hit is re-checked client-side. Errors propagate. None only
-        means no exact match was seen, never proof that none exists.
+        exact-title filter is listed first and, only if it has no match, a
+        semantic search by title is tried; every hit is re-checked
+        client-side and inactive (archived, deleted, obsolete, superseded)
+        entries never count. A list error always propagates; a search error
+        propagates only when the list found no match. So None means both
+        lookups succeeded and neither saw an exact active match.
 
         Args:
             problem_pattern: Exact problem_pattern (the promoted title).
@@ -450,29 +480,31 @@ class KnowledgeStoreClient:
 
         Returns:
             Matching entry id, or None if no exact match was found.
+
+        Raises:
+            AmbiguousEntryMatchError: More than one active entry matches.
         """
         listed = await self._execute_tool(
             "list_entries",
             {"filters": {"problem_pattern": problem_pattern}, "limit": 50, "offset": 0},
         )
-        candidates: list[Any] = list(listed.get("entries", []))
-        searched = await self._execute_tool(
-            "search", {"query": problem_pattern, "limit": 10, "filters": {}}
-        )
-        candidates += [
-            item.get("entry")
-            for item in searched.get("results", [])
-            if isinstance(item, dict)
-        ]
-        for entry_data in candidates:
-            if (
-                isinstance(entry_data, dict)
-                and entry_data.get("problem_pattern") == problem_pattern
-                and entry_data.get("solution") == solution
-                and entry_data.get("id")
-            ):
-                return str(entry_data["id"])
-        return None
+        found = _exact_matches(listed.get("entries", []), problem_pattern, solution)
+        if not found:
+            searched = await self._execute_tool(
+                "search", {"query": problem_pattern, "limit": 10, "filters": {}}
+            )
+            hits = [
+                item.get("entry")
+                for item in searched.get("results", [])
+                if isinstance(item, dict)
+            ]
+            found = _exact_matches(hits, problem_pattern, solution)
+        if len(found) > 1:
+            raise AmbiguousEntryMatchError(
+                f"{len(found)} active store entries match {problem_pattern!r}: "
+                f"{sorted(found)}"
+            )
+        return found[0] if found else None
 
     async def get_stats(self) -> dict[str, Any]:
         """Get collection statistics.
