@@ -22,7 +22,7 @@ from knowledge_curator.clients import (
     KnowledgeStoreClient,
     StagedEntry,
 )
-from knowledge_curator.clients.knowledge_store import AmbiguousEntryMatchError
+from knowledge_curator.clients.knowledge_store import IncompleteLookupError
 from knowledge_curator.config import Settings
 from knowledge_curator.core.models import DecisionType, ReviewDecision
 from knowledge_curator.core.store_actions import (
@@ -599,36 +599,55 @@ async def _match_legacy_promotion(
 ) -> str:
     """Resolve a pre-v3 promotion to its store entry; create it once if absent.
 
-    The old code tagged no operation marker, so an entry it created is
-    matched by marker first, then by exact active title and description.
-    When both lookups succeeded and found nothing, the store is confirmed
-    reachable and the promotion never landed: it is created once, with
-    the operation marker, so a replay finds it by marker. A lookup error
-    propagates (retried); only an ambiguous match needs manual repair.
+    The old code tagged no operation marker, so an entry it created can
+    only be found by exact title and description. Decision table (checked
+    top to bottom; a status never excludes a match, so a deliberately
+    archived original is never resurrected):
+
+    ============================================  ===========================
+    Lookup outcome                                Result
+    ============================================  ===========================
+    marker match (any status)                     applied (that entry)
+    single exact content match (any status)       applied (that entry)
+    multiple exact content matches                needs repair (no create)
+    exhaustive, error-free, zero matches          create once, with marker
+    error or non-exhaustive lookup                raise: retried, then DLQ
+                                                  (non-exhaustive is tagged
+                                                  needs repair)
+    ============================================  ===========================
 
     Raises:
-        ValueError: Several active entries match (needs repair).
+        ValueError: needs repair (ambiguous or non-exhaustive lookup).
         RuntimeError: The store did not accept the promotion.
     """
     entry_id = action["entry_id"]
     store = context.knowledge_store_client
-    existing = await store.find_entry_by_source_session(
-        operation_marker(action["operation_id"])
-    )
-    if existing:
-        return existing
     metadata = action["metadata"]
     try:
-        existing = await store.find_entry_by_content(
+        existing = await store.find_entry_by_source_session(
+            operation_marker(action["operation_id"])
+        )
+        if existing:
+            return existing
+        matches = await store.find_entries_by_content(
             str(metadata.get("title", "")), str(metadata.get("description", ""))
         )
-    except AmbiguousEntryMatchError as e:
+    except IncompleteLookupError as e:
         raise ValueError(
-            f"needs repair: legacy promotion of {entry_id} is ambiguous ({e}); "
-            "verify and promote manually"
+            f"needs repair: legacy promotion of {entry_id} lookup incomplete "
+            f"({e}); verify and promote manually"
         ) from e
-    if existing:
-        logger.info(f"Legacy promotion of {entry_id} matched store entry {existing}")
+    if len(matches) > 1:
+        raise ValueError(
+            f"needs repair: legacy promotion of {entry_id} is ambiguous "
+            f"({dict(sorted(matches.items()))}); verify and promote manually"
+        )
+    if matches:
+        [(existing, status)] = matches.items()
+        logger.info(
+            f"Legacy promotion of {entry_id} matched store entry {existing} "
+            f"(status {status}); not re-created"
+        )
         return existing
     pattern_id = await store.contribute_pattern(
         document=action["document"],

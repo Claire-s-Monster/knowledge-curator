@@ -12,7 +12,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from knowledge_curator.clients import KnowledgeStoreClient, StagedEntry
-from knowledge_curator.clients.knowledge_store import AmbiguousEntryMatchError
+from knowledge_curator.clients.knowledge_store import (
+    IncompleteLookupError,
+    KnowledgeStoreToolError,
+)
 from knowledge_curator.config import Settings
 from knowledge_curator.core.models import QueuedTask, TaskPriority, TaskStatus, TaskType
 from knowledge_curator.core.queue import TaskQueue
@@ -385,82 +388,167 @@ class TestFencingAcrossExternalCalls:
         assert len(store.creates) == 1
 
 
+def _listed(*rows: dict[str, Any]) -> dict[str, Any]:
+    return {"entries": list(rows)}
+
+
+def _fillers(count: int, start: int = 0) -> list[dict[str, Any]]:
+    """Same-title rows with a different solution (never an exact match)."""
+    return [
+        {"id": f"f-{i}", "problem_pattern": "t", "solution": "other"}
+        for i in range(start, start + count)
+    ]
+
+
 class TestLegacyStoreLookup:
-    """KnowledgeStoreClient.find_entry_by_content exact-match semantics."""
+    """KnowledgeStoreClient.find_entries_by_content exhaustive semantics."""
 
     @pytest.mark.asyncio
     async def test_only_exact_title_and_solution_match(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         client = KnowledgeStoreClient()
-        listed = {"entries": [{"id": "near", "problem_pattern": "t", "solution": "x"}]}
+        near = _listed({"id": "near", "problem_pattern": "t", "solution": "x"})
         searched = {
             "results": [
                 {"entry": {"id": "ks-3", "problem_pattern": "t", "solution": "s"}}
             ]
         }
-        execute = AsyncMock(side_effect=[listed, searched, listed, searched])
+        execute = AsyncMock(
+            side_effect=[near, _listed(), searched, near, _listed(), searched]
+        )
         monkeypatch.setattr(client, "_execute_tool", execute)
 
-        assert await client.find_entry_by_content("t", "s") == "ks-3"
-        assert await client.find_entry_by_content("t", "other") is None
+        assert await client.find_entries_by_content("t", "s") == {"ks-3": "active"}
+        assert await client.find_entries_by_content("t", "other") == {}
 
     @pytest.mark.asyncio
-    async def test_inactive_entries_never_match(
+    async def test_entries_in_any_status_match(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """r7 MEDIUM knowledge_store.py:467: archived is no proof of promotion."""
+        """r8 MEDIUM review.py:633: an archived original is still a promotion."""
         client = KnowledgeStoreClient()
-        listed = {
-            "entries": [
+        statuses = ("archived", "deleted", "obsolete", "superseded")
+        listed = _listed(
+            *(
                 {"id": f"ks-{s}", "problem_pattern": "t", "solution": "s", "status": s}
-                for s in ("archived", "deleted", "obsolete", "superseded")
-            ]
+                for s in statuses
+            )
+        )
+        execute = AsyncMock(side_effect=[listed, _listed(), {"results": []}])
+        monkeypatch.setattr(client, "_execute_tool", execute)
+
+        assert await client.find_entries_by_content("t", "s") == {
+            f"ks-{s}": s for s in statuses
         }
-        execute = AsyncMock(side_effect=[listed, {"results": []}])
-        monkeypatch.setattr(client, "_execute_tool", execute)
-
-        assert await client.find_entry_by_content("t", "s") is None
 
     @pytest.mark.asyncio
-    async def test_listed_match_survives_search_failure(
+    async def test_match_behind_a_full_page_is_found(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """r7 MEDIUM knowledge_store.py:459: search is only a fallback."""
+        """r8 MEDIUM knowledge_store.py:489: paging runs to an empty page."""
         client = KnowledgeStoreClient()
-        listed = {"entries": [{"id": "ks-1", "problem_pattern": "t", "solution": "s"}]}
-        execute = AsyncMock(side_effect=[listed, RuntimeError("search down")])
+        target = {"id": "ks-t", "problem_pattern": "t", "solution": "s"}
+        execute = AsyncMock(
+            side_effect=[
+                _listed(*_fillers(50)),
+                _listed(target),
+                _listed(),
+                {"results": []},
+            ]
+        )
         monkeypatch.setattr(client, "_execute_tool", execute)
 
-        assert await client.find_entry_by_content("t", "s") == "ks-1"
-        assert execute.await_count == 1
+        assert await client.find_entries_by_content("t", "s") == {"ks-t": "active"}
+        offsets = [c.args[1]["offset"] for c in execute.await_args_list[:3]]
+        assert offsets == [0, 50, 51]
 
     @pytest.mark.asyncio
-    async def test_search_failure_without_a_listed_match_propagates(
+    async def test_search_failure_propagates(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         client = KnowledgeStoreClient()
-        execute = AsyncMock(side_effect=[{"entries": []}, RuntimeError("down")])
+        execute = AsyncMock(side_effect=[_listed(), RuntimeError("down")])
         monkeypatch.setattr(client, "_execute_tool", execute)
 
         with pytest.raises(RuntimeError, match="down"):
-            await client.find_entry_by_content("t", "s")
+            await client.find_entries_by_content("t", "s")
 
     @pytest.mark.asyncio
-    async def test_two_active_matches_are_ambiguous(
+    async def test_ignored_offset_is_incomplete(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         client = KnowledgeStoreClient()
-        listed = {
-            "entries": [
-                {"id": i, "problem_pattern": "t", "solution": "s"}
-                for i in ("ks-1", "ks-2", "ks-1")
-            ]
-        }
-        monkeypatch.setattr(client, "_execute_tool", AsyncMock(return_value=listed))
+        page = _listed(*_fillers(3))
+        monkeypatch.setattr(client, "_execute_tool", AsyncMock(return_value=page))
 
-        with pytest.raises(AmbiguousEntryMatchError):
-            await client.find_entry_by_content("t", "s")
+        with pytest.raises(IncompleteLookupError, match="repeated"):
+            await client.find_entries_by_content("t", "s")
+
+    @pytest.mark.asyncio
+    async def test_page_cap_is_incomplete(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = KnowledgeStoreClient()
+        pages = [_listed(*_fillers(50, start=50 * n)) for n in range(25)]
+        monkeypatch.setattr(client, "_execute_tool", AsyncMock(side_effect=pages))
+
+        with pytest.raises(IncompleteLookupError, match="pages"):
+            await client.find_entries_by_content("t", "s")
+
+    @pytest.mark.asyncio
+    async def test_missing_entries_list_is_an_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = KnowledgeStoreClient()
+        monkeypatch.setattr(client, "_execute_tool", AsyncMock(return_value={}))
+
+        with pytest.raises(KnowledgeStoreToolError, match="entries"):
+            await client.find_entries_by_content("t", "s")
+
+
+def _mcp(body: Any, *, is_error: bool = False) -> dict[str, Any]:
+    text = body if isinstance(body, str) else json.dumps(body)
+    return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+class TestToolErrors:
+    """r8 LOW knowledge_store.py:195: a tool error is never an empty result."""
+
+    @pytest.mark.parametrize(
+        "result",
+        [
+            _mcp({"entries": []}, is_error=True),
+            _mcp("Tool execution failed: boom", is_error=True),
+            _mcp({"error": {"code": -1, "message": "boom"}}),
+            _mcp({"status": "error", "message": "boom"}),
+            _mcp(["not", "an", "object"]),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_structured_errors_raise(
+        self, monkeypatch: pytest.MonkeyPatch, result: dict[str, Any]
+    ) -> None:
+        client = KnowledgeStoreClient()
+        monkeypatch.setattr(client, "_call_mcp", AsyncMock(return_value=result))
+
+        with pytest.raises(KnowledgeStoreToolError):
+            await client.find_entry_by_source_session("curator-op:abc")
+        with pytest.raises(KnowledgeStoreToolError):
+            await client.find_entries_by_content("t", "s")
+        with pytest.raises(KnowledgeStoreToolError):
+            await client.search("t")
+
+    @pytest.mark.asyncio
+    async def test_clean_body_parses(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = KnowledgeStoreClient()
+        monkeypatch.setattr(
+            client,
+            "_call_mcp",
+            AsyncMock(return_value=_mcp({"entry_id": "ks-1", "error": None})),
+        )
+
+        assert await client.add_entry("t", "s") == "ks-1"
 
 
 class TestFingerprintStability:

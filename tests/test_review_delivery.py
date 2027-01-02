@@ -280,20 +280,20 @@ class TestStoreLookup:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         client = KnowledgeStoreClient()
-        execute = AsyncMock(
-            return_value={
-                "entries": [
-                    {"id": "other", "source_session": "session-x"},
-                    {"id": "ks-7", "source_session": "curator-op:abc"},
-                ]
-            }
-        )
+        page = {
+            "entries": [
+                {"id": "other", "source_session": "session-x"},
+                {"id": "ks-7", "source_session": "curator-op:abc"},
+            ]
+        }
+        execute = AsyncMock(side_effect=[page, page, {"entries": []}])
         monkeypatch.setattr(client, "_execute_tool", execute)
 
         assert await client.find_entry_by_source_session("curator-op:abc") == "ks-7"
         assert await client.find_entry_by_source_session("curator-op:zzz") is None
         params = execute.await_args.args[1]
         assert params["filters"] == {"source_session": "curator-op:zzz"}
+        assert params["offset"] == 2  # paged to an empty page
 
     @pytest.mark.asyncio
     async def test_lookup_errors_propagate(

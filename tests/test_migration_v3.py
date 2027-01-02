@@ -10,8 +10,12 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from knowledge_curator.clients import KnowledgeBridgeClient, StagedEntry
-from knowledge_curator.clients.knowledge_store import AmbiguousEntryMatchError
+from knowledge_curator.clients import (
+    KnowledgeBridgeClient,
+    KnowledgeStoreClient,
+    StagedEntry,
+)
+from knowledge_curator.clients.knowledge_store import KnowledgeStoreToolError
 from knowledge_curator.config import Settings
 from knowledge_curator.core.models import (
     QueuedTask,
@@ -20,6 +24,7 @@ from knowledge_curator.core.models import (
     TaskType,
 )
 from knowledge_curator.core.queue import TaskQueue
+from knowledge_curator.core.store_actions import operation_marker
 from knowledge_curator.database.repository import Repository, decision_delivery_key
 from knowledge_curator.llm.client import LLMUsage
 from knowledge_curator.tasks.notify import deliver_decision
@@ -97,7 +102,7 @@ def _context(repo: Repository) -> ReviewContext:
     store = AsyncMock()
     store.search_similar = AsyncMock(return_value=[])
     store.find_entry_by_source_session = AsyncMock(return_value=None)
-    store.find_entry_by_content = AsyncMock(return_value=None)
+    store.find_entries_by_content = AsyncMock(return_value={})
     store.contribute_pattern = AsyncMock(return_value="ks-9")
     bridge = AsyncMock()
     bridge.get_staged_entry = AsyncMock(
@@ -110,6 +115,74 @@ def _context(repo: Repository) -> ReviewContext:
         bridge_client=bridge,
         repository=repo,
     )
+
+
+def _mcp(body: Any, *, is_error: bool = False) -> dict[str, Any]:
+    return {
+        "content": [{"type": "text", "text": json.dumps(body)}],
+        "isError": is_error,
+    }
+
+
+class _FakeStoreServer:
+    """MCP-level store double for one decision-table case."""
+
+    def __init__(self, case: str, action: dict[str, Any]) -> None:
+        self.case = case
+        self.marker = operation_marker(action["operation_id"])
+        title = str(action["metadata"]["title"])
+        self.desc = str(action["metadata"]["description"])
+        self.creates: list[dict[str, Any]] = []
+        self.marker_rows: list[dict[str, Any]] = []
+        self.search_rows: list[dict[str, Any]] = []
+        fillers = [
+            {"id": f"f-{i}", "problem_pattern": title, "solution": f"other-{i}"}
+            for i in range(1100 if case == "page_cap_reached" else 50)
+        ]
+        self.title_rows = fillers
+
+        def hit(entry_id: str, status: str = "active") -> dict[str, Any]:
+            return {
+                "id": entry_id,
+                "problem_pattern": title,
+                "solution": self.desc,
+                "status": status,
+            }
+
+        if case == "marker_archived":
+            marked = {**hit("ks-m", "archived"), "source_session": self.marker}
+            self.marker_rows = [marked]
+        elif case == "content_archived":
+            self.title_rows = [hit("ks-a", "archived"), *fillers]
+        elif case == "content_behind_full_page":
+            self.title_rows = [*fillers, hit("ks-late")]
+        elif case == "content_via_search_only":
+            self.search_rows = [hit("ks-s")]
+        elif case == "two_content_matches":
+            self.title_rows = [hit("ks-1"), *fillers, hit("ks-2", "deleted")]
+
+    def _list(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self.case == "list_is_error":
+            return _mcp({"entries": []}, is_error=True)
+        if self.case == "list_error_body":
+            return _mcp({"error": {"code": 500, "message": "index offline"}})
+        by_marker = "source_session" in params["filters"]
+        rows = self.marker_rows if by_marker else self.title_rows
+        start = 0 if self.case == "offset_ignored" else params["offset"]
+        return _mcp({"entries": rows[start : start + params["limit"]]})
+
+    async def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        tool = params["arguments"]["tool_name"]
+        tool_params = params["arguments"]["parameters"]
+        if tool == "list_entries":
+            return self._list(tool_params)
+        if tool == "search":
+            if self.case == "search_is_error":
+                return _mcp("search backend down", is_error=True)
+            return _mcp({"results": [{"entry": r} for r in self.search_rows]})
+        assert tool == "add_entry"
+        self.creates.append(tool_params)
+        return _mcp({"entry_id": "ks-new"})
 
 
 class TestLegacyFallbackNotifies:
@@ -138,13 +211,15 @@ class TestLegacyFallbackNotifies:
 
         context = _context(repo)
         store = context.knowledge_store_client
-        store.find_entry_by_content = AsyncMock(return_value="ks-legacy")
+        store.find_entries_by_content = AsyncMock(
+            return_value={"ks-legacy": "active"}
+        )
         await review_staged_entry(ReviewPayload(entry_id="e-1"), context, "r-1")
 
         context.llm_client.complete_json.assert_not_awaited()
         context.bridge_client.get_staged_entry.assert_not_awaited()
         store.contribute_pattern.assert_not_awaited()
-        assert store.find_entry_by_content.await_args.args[0] == "legacy pattern"
+        assert store.find_entries_by_content.await_args.args[0] == "legacy pattern"
         resumed = await repo.get_review_decision("e-1")
         assert resumed is not None
         assert resumed.store_ref == "ks-legacy"
@@ -256,8 +331,8 @@ class TestLegacyFallbackNotifies:
 
         context = _context(repo)
         store = context.knowledge_store_client
-        store.find_entry_by_content = AsyncMock(
-            side_effect=AmbiguousEntryMatchError("2 active store entries match")
+        store.find_entries_by_content = AsyncMock(
+            return_value={"ks-1": "active", "ks-2": "archived"}
         )
         with pytest.raises(ValueError, match="needs repair"):
             await review_staged_entry(ReviewPayload(entry_id="e-1"), context, "r-1")
@@ -274,7 +349,9 @@ class TestLegacyFallbackNotifies:
 
         context = _context(repo)
         store = context.knowledge_store_client
-        store.find_entry_by_content = AsyncMock(side_effect=httpx.ConnectError("down"))
+        store.find_entries_by_content = AsyncMock(
+            side_effect=httpx.ConnectError("down")
+        )
         with pytest.raises(httpx.ConnectError):
             await review_staged_entry(ReviewPayload(entry_id="e-1"), context, "r-1")
 
@@ -282,6 +359,62 @@ class TestLegacyFallbackNotifies:
         stored = await repo.get_review_decision("e-1")
         assert stored is not None
         assert stored.applied is False
+
+    @pytest.mark.parametrize(
+        ("case", "expected"),
+        [
+            ("marker_archived", "applied:ks-m"),
+            ("content_archived", "applied:ks-a"),
+            ("content_behind_full_page", "applied:ks-late"),
+            ("content_via_search_only", "applied:ks-s"),
+            ("two_content_matches", "repair"),
+            ("zero_matches_exhaustive", "create"),
+            ("list_is_error", "error"),
+            ("list_error_body", "error"),
+            ("search_is_error", "error"),
+            ("offset_ignored", "repair"),
+            ("page_cap_reached", "repair"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_legacy_promote_decision_table(
+        self, repo: Repository, case: str, expected: str
+    ) -> None:
+        """r8: every row of the _match_legacy_promotion decision table."""
+        await self._legacy_promote(repo)
+        stored = await repo.get_review_decision("e-1")
+        assert stored is not None
+        assert stored.action is not None
+        server = _FakeStoreServer(case, stored.action)
+        context = _context(repo)
+        client = KnowledgeStoreClient()
+        client._call_mcp = server.call  # type: ignore[method-assign]
+        context.knowledge_store_client = client
+
+        run = review_staged_entry(ReviewPayload(entry_id="e-1"), context, "r-1")
+        if expected == "repair":
+            with pytest.raises(ValueError, match="needs repair"):
+                await run
+        elif expected == "error":
+            with pytest.raises(KnowledgeStoreToolError):
+                await run
+        else:
+            await run
+
+        resumed = await repo.get_review_decision("e-1")
+        assert resumed is not None
+        if expected.startswith("applied:"):
+            assert server.creates == []
+            assert resumed.applied is True
+            assert resumed.store_ref == expected.removeprefix("applied:")
+        elif expected == "create":
+            assert len(server.creates) == 1
+            assert server.creates[0]["source_session"] == server.marker
+            assert resumed.store_ref == "ks-new"
+        else:
+            assert server.creates == []
+            assert resumed.applied is False
+            assert await _notify_tasks(repo) == []
 
     @pytest.mark.asyncio
     async def test_finished_review_is_left_alone(self, repo: Repository) -> None:
