@@ -18,7 +18,11 @@ from loguru import logger
 from knowledge_curator.clients import KnowledgeBridgeClient, KnowledgeStoreClient
 from knowledge_curator.config import Settings, get_settings
 from knowledge_curator.core.models import QueuedTask, TaskType
-from knowledge_curator.core.queue import TaskQueue
+from knowledge_curator.core.queue import (
+    DEFAULT_RECOVERY_BACKOFF,
+    MAX_RECOVERY_BACKOFF,
+    TaskQueue,
+)
 from knowledge_curator.database.repository import Repository
 from knowledge_curator.llm.client import HAS_SDK, CuratorLLMClient
 from knowledge_curator.logging import configure_logging
@@ -36,6 +40,7 @@ from knowledge_curator.tasks import (
     ReviewContext,
     ReviewPayload,
     deduplicate,
+    deliver_decision,
     detect_obsolescence,
     identify_gaps,
     process_feedback,
@@ -75,8 +80,10 @@ class CuratorDaemon:
         self._uvicorn_server: uvicorn.Server | None = None
         self._shutdown_event = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
+        self._queue_task: asyncio.Task[None] | None = None
         self._is_shutting_down = False
         self._shutdown_start_time: float | None = None
+        self.worker_restart_backoff = DEFAULT_RECOVERY_BACKOFF
 
     async def start(self) -> None:
         """Start the daemon and all its components."""
@@ -117,7 +124,8 @@ class CuratorDaemon:
         self._register_task_handlers()
 
         # Start background tasks
-        self._tasks.append(asyncio.create_task(self._run_queue_processor()))
+        self._queue_task = asyncio.create_task(self._run_queue_processor())
+        self._tasks.append(self._queue_task)
 
         # Start webhook server
         self._tasks.append(asyncio.create_task(self._run_webhook_server()))
@@ -172,13 +180,24 @@ class CuratorDaemon:
             repository=self.repository,
         )
 
+        queue = self.task_queue
+
         async def handle_review(task: QueuedTask) -> None:
-            """Handle review_staged_entry task."""
+            """Handle review_staged_entry task (writes fenced by the lease)."""
             payload = ReviewPayload(**task.payload)
-            await review_staged_entry(payload, review_context, task_id=task.id)
+            await review_staged_entry(
+                payload, review_context, task_id=task.id, fence=queue.fence
+            )
 
         self.task_queue.register_handler(TaskType.REVIEW_STAGED, handle_review)
         logger.info("Registered handler: review_staged_entry")
+
+        async def handle_notify(task: QueuedTask) -> None:
+            """Handle notify_decision task (retryable bridge delivery)."""
+            await deliver_decision(task.payload, self.bridge_client)
+
+        self.task_queue.register_handler(TaskType.NOTIFY_DECISION, handle_notify)
+        logger.info("Registered handler: notify_decision")
 
         # Phase 5: Register process_feedback handler
         feedback_context = FeedbackContext(
@@ -267,16 +286,30 @@ class CuratorDaemon:
             )
 
     async def _run_queue_processor(self) -> None:
-        """Run the task queue processor until shutdown."""
+        """Run the task queue processor until shutdown, restarting it.
+
+        TaskQueue.run supervises lease loss and renewal failures itself
+        (reacquire, recover, resume with backoff); this loop also restarts
+        it with backoff if it ever exits unexpectedly, so the daemon never
+        keeps accepting webhooks with nothing draining them.
+        """
         if self.task_queue is None:
             return
 
+        delay = self.worker_restart_backoff
         try:
-            await self.task_queue.run(poll_interval=1.0)
+            while not self._is_shutting_down:
+                try:
+                    await self.task_queue.run(poll_interval=1.0)
+                except Exception as e:
+                    logger.exception(f"Queue processor error: {e}")
+                if self._is_shutting_down:
+                    return
+                logger.warning(f"Queue processor exited; restarting in {delay}s")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, MAX_RECOVERY_BACKOFF)
         except asyncio.CancelledError:
             logger.info("Queue processor cancelled")
-        except Exception as e:
-            logger.exception(f"Queue processor error: {e}")
 
     async def _run_webhook_server(self) -> None:
         """Run the webhook server until shutdown."""
@@ -447,6 +480,23 @@ class CuratorDaemon:
         """Wait until shutdown is complete."""
         await self._shutdown_event.wait()
 
+    def _worker_status(self) -> dict[str, object]:
+        """Report whether the queue worker is alive, leased and processing.
+
+        Not ready while the worker is down, restarting, or its lease renewal
+        is overdue.
+        """
+        alive = self._queue_task is not None and not self._queue_task.done()
+        queue = self.task_queue
+        overdue = queue is not None and queue.renewal_overdue
+        ready = alive and queue is not None and queue.is_ready
+        return {
+            "alive": alive,
+            "ready": ready,
+            "state": queue.worker_state if queue else "absent",
+            "lease_renewal_overdue": overdue,
+        }
+
     async def health_check(self) -> dict[str, object]:
         """Perform health check.
 
@@ -486,6 +536,12 @@ class CuratorDaemon:
             except Exception as e:
                 status["queue"] = {"error": str(e)}
                 status["status"] = "unhealthy"
+
+        # Check the worker: webhooks are only useful if something drains them
+        worker = self._worker_status()
+        status["worker"] = worker
+        if not worker["ready"]:
+            status["status"] = "unhealthy"
 
         # Check LLM client
         if self.llm_client:

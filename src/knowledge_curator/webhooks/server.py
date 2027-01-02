@@ -6,6 +6,7 @@ Provides HTTP endpoints for:
 - Status information
 """
 
+import sqlite3
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -18,6 +19,7 @@ from pydantic import ValidationError
 
 from knowledge_curator import __version__
 from knowledge_curator.core.models import TaskPriority, TaskType
+from knowledge_curator.database.repository import ClaimConflictError
 from knowledge_curator.metrics import get_metrics
 from knowledge_curator.webhooks.handlers import WebhookHandlers
 from knowledge_curator.webhooks.models import (
@@ -33,6 +35,21 @@ from knowledge_curator.webhooks.models import (
 
 if TYPE_CHECKING:
     from knowledge_curator.daemon import CuratorDaemon
+
+
+def is_sqlite_busy(exc: sqlite3.OperationalError) -> bool:
+    """True for SQLite lock contention (SQLITE_BUSY / SQLITE_LOCKED)."""
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
+
+
+def database_busy() -> HTTPException:
+    """Retryable 503 for SQLite lock contention (nothing was written)."""
+    return HTTPException(
+        status_code=503,
+        detail="Database busy; retry later",
+        headers={"Retry-After": "1"},
+    )
 
 
 class WebhookServer:
@@ -195,11 +212,11 @@ class WebhookServer:
             )
 
             # Handle the event
-            task_id = await self.handlers.handle_event(event)
+            result = await self.handlers.handle_event(event)
 
             return WebhookResponse(
-                status="accepted",
-                task_id=task_id,
+                status="duplicate" if result.duplicate else "accepted",
+                task_id=result.task_id,
             )
 
         except ValidationError as e:
@@ -216,29 +233,45 @@ class WebhookServer:
                 error=str(e),
             )
 
-        except Exception as e:
-            logger.exception(f"Webhook handling error: {e}")
-            return WebhookResponse(
-                status="error",
-                error="Internal server error",
-            )
+        except sqlite3.OperationalError as e:
+            if not is_sqlite_busy(e):
+                return self._internal_error(e)
+            # Nothing was saved: answer retryably so the bridge redelivers.
+            logger.warning(f"Database busy while handling webhook: {e}")
+            raise database_busy() from e
 
-    async def _health_check(self) -> HealthResponse:
-        """Perform health check.
+        except Exception as e:
+            return self._internal_error(e)
+
+    @staticmethod
+    def _internal_error(exc: Exception) -> WebhookResponse:
+        logger.exception(f"Webhook handling error: {exc}")
+        return WebhookResponse(
+            status="error",
+            error="Internal server error",
+        )
+
+    async def _health_check(self, response: Response) -> HealthResponse:
+        """Perform health check (HTTP 503 when unhealthy or shutting down).
 
         Returns:
             Health status response.
         """
         health = await self.daemon.health_check()
 
+        status = str(health["status"])
+        if status in ("unhealthy", "shutting_down"):
+            response.status_code = 503
         queue_data = health.get("queue", {})
+        worker_data = health.get("worker", {})
         return HealthResponse(
-            status=str(health["status"]),
+            status=status,
             version=__version__,
-            database=str(health["database"]),
+            database=str(health.get("database", "unknown")),
             queue=queue_data if isinstance(queue_data, dict) else {},
             uptime_seconds=time.time() - self.start_time,
             sdk_available=bool(health.get("sdk_available", False)),
+            worker=worker_data if isinstance(worker_data, dict) else {},
         )
 
     async def _get_status(self) -> dict[str, Any]:
@@ -378,10 +411,22 @@ class WebhookServer:
         priority_str = request.priority if request else "high"
         priority = priority_map.get(priority_str.lower(), TaskPriority.HIGH)
 
-        new_task_id = await self.daemon.repository.retry_from_dlq(
-            dlq_id=dlq_id,
-            priority=priority,
-        )
+        try:
+            new_task_id = await self.daemon.repository.retry_from_dlq(
+                dlq_id=dlq_id,
+                priority=priority,
+            )
+        except ClaimConflictError as e:
+            logger.warning(f"Refused DLQ retry {dlq_id[:8]}...: {e}")
+            return DLQRetryResponse(
+                status="error",
+                error=f"Duplicate review: learning already held by task {e.task_id}",
+            )
+        except sqlite3.OperationalError as e:
+            if not is_sqlite_busy(e):
+                raise
+            logger.warning(f"Database busy while retrying DLQ entry: {e}")
+            raise database_busy() from e
 
         if new_task_id is None:
             return DLQRetryResponse(

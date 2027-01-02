@@ -68,6 +68,15 @@ class StagedLearningPayload(BaseModel):
         default_factory=dict,
         description="Additional metadata",
     )
+    revision: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "Staging revision. The bridge increments it when it reopens an "
+            "entry and stages it again; a new revision is reviewed anew, a "
+            "redelivery of the same revision is a duplicate."
+        ),
+    )
 
 
 class OutcomePayload(BaseModel):
@@ -98,7 +107,7 @@ class CurationRequestPayload(BaseModel):
 class WebhookResponse(BaseModel):
     """Standard webhook response."""
 
-    status: str = Field(description="accepted, rejected, ignored, or error")
+    status: str = Field(description="accepted, duplicate, rejected, ignored, or error")
     task_id: str | None = Field(
         default=None,
         description="Created task ID if accepted",
@@ -118,6 +127,9 @@ class HealthResponse(BaseModel):
     queue: dict[str, Any] = Field(description="Queue statistics")
     uptime_seconds: float = Field(description="Daemon uptime in seconds")
     sdk_available: bool = Field(description="Whether claude-agent-sdk is installed")
+    worker: dict[str, Any] = Field(
+        default_factory=dict, description="Queue worker liveness and state"
+    )
 
 
 # DLQ Management Models

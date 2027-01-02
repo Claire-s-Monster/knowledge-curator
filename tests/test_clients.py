@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -16,6 +18,10 @@ from knowledge_curator.clients import (
     StagedEntry,
 )
 from knowledge_curator.config import Settings
+from knowledge_curator.core.models import QueuedTask, TaskType
+from knowledge_curator.core.queue import TaskQueue
+from knowledge_curator.database.repository import Repository
+from knowledge_curator.tasks.notify import deliver_decision
 
 
 class TestKnowledgeStoreClient:
@@ -383,6 +389,99 @@ class TestKnowledgeBridgeClient:
 
         result = await client.notify_decision(decision)
         assert result is False
+
+    @staticmethod
+    def _http_returning(status: int, body: object) -> AsyncMock:
+        response = httpx.Response(
+            status, json=body, request=httpx.Request("POST", "http://b/curator")
+        )
+        mock_http = AsyncMock()
+        mock_http.post.return_value = response
+        mock_http.is_closed = False
+        return mock_http
+
+    @staticmethod
+    def _decision() -> CurationDecision:
+        return CurationDecision(
+            entry_id="staged-1", decision="reject", reason="dup", confidence=1.0
+        )
+
+    async def test_notify_decision_sends_idempotency_key(
+        self, client: KnowledgeBridgeClient
+    ) -> None:
+        client._client = self._http_returning(200, {"status": "ok"})
+
+        assert await client.notify_decision(self._decision(), idempotency_key="k-1")
+        call = client._client.post.await_args
+        assert call.kwargs["headers"] == {"Idempotency-Key": "k-1"}
+
+    async def test_notify_decision_already_decided_is_success(
+        self, client: KnowledgeBridgeClient, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client._client = self._http_returning(409, {"error": "already_decided"})
+
+        with caplog.at_level(logging.INFO, logger="knowledge_curator.clients.bridge"):
+            result = await client.notify_decision(self._decision(), "k-1")
+
+        assert result is True
+        assert any(
+            r.levelno == logging.INFO and "already decided" in r.getMessage()
+            for r in caplog.records
+        )
+
+    async def test_notify_decision_idempotency_conflict_fails(
+        self, client: KnowledgeBridgeClient, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client._client = self._http_returning(409, {"error": "idempotency_conflict"})
+
+        with caplog.at_level(logging.INFO, logger="knowledge_curator.clients.bridge"):
+            result = await client.notify_decision(self._decision(), "k-1")
+
+        assert result is False
+        assert any(
+            r.levelno == logging.ERROR
+            and r.getMessage().startswith("decision_idempotency_conflict")
+            for r in caplog.records
+        )
+
+    @pytest.mark.parametrize(
+        ("status", "body"),
+        [(409, {"error": "other"}), (409, ["not", "a", "dict"]), (422, {})],
+    )
+    async def test_notify_decision_other_errors_fail(
+        self, client: KnowledgeBridgeClient, status: int, body: object
+    ) -> None:
+        client._client = self._http_returning(status, body)
+
+        assert await client.notify_decision(self._decision(), "k-1") is False
+
+    async def test_idempotency_conflict_ends_in_dlq(self, tmp_path: Path) -> None:
+        repo = Repository(tmp_path / "conflict.db")
+        await repo.connect()
+        try:
+            settings = Settings(db_path=tmp_path / "conflict.db", log_level="DEBUG")
+            queue = TaskQueue(repo, settings)
+            bridge = KnowledgeBridgeClient()
+            bridge._client = self._http_returning(
+                409, {"error": "idempotency_conflict"}
+            )
+
+            async def deliver(task: QueuedTask) -> None:
+                await deliver_decision(task.payload, bridge)
+
+            queue.register_handler(TaskType.NOTIFY_DECISION, deliver)
+            await queue.enqueue(
+                TaskType.NOTIFY_DECISION,
+                {**self._decision().model_dump(), "delivery_key": "k-1"},
+            )
+            processed = 0
+            while await queue.process_next():
+                processed += 1
+
+            assert processed == settings.retry.max_attempts
+            assert await repo.get_dlq_count() == 1
+        finally:
+            await repo.close()
 
     async def test_register_webhook_success(
         self, client: KnowledgeBridgeClient

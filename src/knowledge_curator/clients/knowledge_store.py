@@ -14,6 +14,8 @@ import httpx
 from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from knowledge_curator.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -43,6 +45,71 @@ class SearchResult(BaseModel):
 
     entry: KnowledgeEntry
     similarity_score: float = Field(ge=0.0, le=1.0)
+
+
+# Exhaustive lookups page through list_entries; past this many pages the
+# result is reported incomplete instead of being trusted as "not found".
+LOOKUP_PAGE_SIZE = 50
+LOOKUP_MAX_PAGES = 20
+
+
+class KnowledgeStoreToolError(RuntimeError):
+    """The store answered a tool call with an error (isError or error body)."""
+
+
+class IncompleteLookupError(RuntimeError):
+    """A lookup could not prove it saw every candidate entry."""
+
+
+def _exact_matches(
+    candidates: list[Any], problem_pattern: str, solution: str
+) -> dict[str, str]:
+    """Id -> status of entries (any status) with exactly this problem/solution."""
+    found: dict[str, str] = {}
+    for entry_data in candidates:
+        if (
+            isinstance(entry_data, dict)
+            and entry_data.get("problem_pattern") == problem_pattern
+            and entry_data.get("solution") == solution
+            and entry_data.get("id")
+        ):
+            found[str(entry_data["id"])] = str(entry_data.get("status") or "active")
+    return found
+
+
+def _tool_list(result: dict[str, Any], key: str, tool_name: str) -> list[Any]:
+    """Return result[key] as a list; a missing or malformed list is an error."""
+    value = result.get(key)
+    if not isinstance(value, list):
+        raise KnowledgeStoreToolError(f"{tool_name} returned no {key!r} list")
+    return value
+
+
+def _parse_tool_result(tool_name: str, result: dict[str, Any]) -> dict[str, Any]:
+    """Decode an MCP tools/call result; structured tool errors raise.
+
+    Raises:
+        KnowledgeStoreToolError: isError is set, the body is not an object,
+            or the body carries an error (``error`` or ``status: error``).
+    """
+    content = result.get("content", [])
+    text = content[0].get("text", "{}") if content else "{}"
+    if result.get("isError"):
+        raise KnowledgeStoreToolError(f"{tool_name} failed: {text}")
+    try:
+        # The result is a string representation of a dict
+        import ast
+
+        parsed = ast.literal_eval(text)
+    except (ValueError, SyntaxError):
+        parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise KnowledgeStoreToolError(f"{tool_name} returned a non-object body")
+    if parsed.get("error") or parsed.get("status") == "error":
+        raise KnowledgeStoreToolError(
+            f"{tool_name} failed: {parsed.get('error') or parsed}"
+        )
+    return parsed
 
 
 class KnowledgeStoreClient:
@@ -153,6 +220,9 @@ class KnowledgeStoreClient:
 
         Returns:
             Tool execution result.
+
+        Raises:
+            KnowledgeStoreToolError: The store reported a tool error.
         """
         result = await self._call_mcp(
             "tools/call",
@@ -164,21 +234,40 @@ class KnowledgeStoreClient:
                 },
             },
         )
+        return _parse_tool_result(tool_name, result)
 
-        # Parse the text content from MCP response
-        content = result.get("content", [])
-        if content:
-            text = content[0].get("text", "{}")
-            # The result is a string representation of a dict
-            try:
-                # Try Python literal first (handles single quotes, etc.)
-                import ast
+    async def _iter_listed(self, filters: dict[str, Any]) -> AsyncIterator[Any]:
+        """Yield every list_entries row for the filter, page by page.
 
-                return ast.literal_eval(text)  # type: ignore[no-any-return]
-            except (ValueError, SyntaxError):
-                # Fall back to JSON
-                return json.loads(text)  # type: ignore[no-any-return]
-        return {}
+        Paging stops only at an empty page, so a server-side limit cap
+        cannot end it early. Errors propagate.
+
+        Raises:
+            IncompleteLookupError: A page repeated an id (offset ignored) or
+                the page cap was reached; the rows seen are not exhaustive.
+        """
+        seen: set[str] = set()
+        offset = 0
+        for _ in range(LOOKUP_MAX_PAGES):
+            result = await self._execute_tool(
+                "list_entries",
+                {"filters": filters, "limit": LOOKUP_PAGE_SIZE, "offset": offset},
+            )
+            page = _tool_list(result, "entries", "list_entries")
+            if not page:
+                return
+            ids = {str(r["id"]) for r in page if isinstance(r, dict) and r.get("id")}
+            if ids & seen:
+                raise IncompleteLookupError(
+                    f"list_entries {filters} repeated entries at offset {offset}"
+                )
+            seen |= ids
+            for row in page:
+                yield row
+            offset += len(page)
+        raise IncompleteLookupError(
+            f"list_entries {filters} exceeded {LOOKUP_MAX_PAGES} pages"
+        )
 
     async def health_check(self) -> bool:
         """Check if Knowledge Store server is healthy.
@@ -406,6 +495,74 @@ class KnowledgeStoreClient:
         except Exception as e:
             logger.error(f"Knowledge Store list_entries error: {e}")
             return []
+
+    async def find_entry_by_source_session(self, source_session: str) -> str | None:
+        """Return the id of an entry whose source_session equals the value.
+
+        Used as a lookup-before-create: the store has no idempotency key, so
+        a promotion is tagged with a stable operation marker. The filter is
+        re-checked client-side and any status counts. The listing is paged
+        to exhaustion (stopping early at the first match), and errors
+        propagate, so a failed or partial lookup never looks like "not
+        found" (which would re-create).
+
+        Args:
+            source_session: Exact source_session value to find.
+
+        Returns:
+            Matching entry id, or None if no entry has that value.
+
+        Raises:
+            IncompleteLookupError: The listing could not be exhausted.
+        """
+        async for entry_data in self._iter_listed({"source_session": source_session}):
+            if (
+                isinstance(entry_data, dict)
+                and entry_data.get("source_session") == source_session
+                and entry_data.get("id")
+            ):
+                return str(entry_data["id"])
+        return None
+
+    async def find_entries_by_content(
+        self, problem_pattern: str, solution: str
+    ) -> dict[str, str]:
+        """Return id -> status of every entry with exactly this problem/solution.
+
+        Used for promotions made before operation markers existed. The
+        exact-title listing is paged to exhaustion; a semantic search by
+        title is added as a positive-only cross-check (it can add matches,
+        never prove absence). Every row is re-checked client-side and
+        entries in any status (archived, deleted, ...) count. Any error
+        propagates, so an empty result means both lookups succeeded and
+        the listing was exhaustive.
+
+        Args:
+            problem_pattern: Exact problem_pattern (the promoted title).
+            solution: Exact solution (the promoted description).
+
+        Returns:
+            Matching entry ids mapped to their status (empty: none).
+
+        Raises:
+            IncompleteLookupError: The listing could not be exhausted.
+        """
+        listed = [
+            row async for row in self._iter_listed({"problem_pattern": problem_pattern})
+        ]
+        searched = await self._execute_tool(
+            "search",
+            {"query": problem_pattern, "limit": LOOKUP_PAGE_SIZE, "filters": {}},
+        )
+        hits = [
+            item.get("entry")
+            for item in _tool_list(searched, "results", "search")
+            if isinstance(item, dict)
+        ]
+        return {
+            **_exact_matches(hits, problem_pattern, solution),
+            **_exact_matches(listed, problem_pattern, solution),
+        }
 
     async def get_stats(self) -> dict[str, Any]:
         """Get collection statistics.

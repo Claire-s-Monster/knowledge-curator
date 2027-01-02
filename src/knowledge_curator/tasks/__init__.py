@@ -21,6 +21,7 @@ from knowledge_curator.tasks.gaps import (
     GapPayload,
     identify_gaps,
 )
+from knowledge_curator.tasks.notify import deliver_decision
 from knowledge_curator.tasks.obsolescence import (
     ObsolescenceContext,
     ObsolescencePayload,
@@ -51,4 +52,6 @@ __all__ = [
     "GapContext",
     "GapPayload",
     "identify_gaps",
+    # Retryable bridge decision delivery
+    "deliver_decision",
 ]

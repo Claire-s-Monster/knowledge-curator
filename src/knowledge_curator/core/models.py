@@ -25,6 +25,9 @@ class TaskStatus(StrEnum):
 
     PENDING = "pending"
     PROCESSING = "processing"
+    # A review whose store action succeeded and whose bridge notification is
+    # queued; it completes when that notify_decision task completes.
+    AWAITING_DELIVERY = "awaiting_delivery"
     COMPLETED = "completed"
     FAILED = "failed"
 
@@ -38,6 +41,7 @@ class TaskType(StrEnum):
     DETECT_OBSOLESCENCE = "detect_obsolescence"
     IDENTIFY_GAPS = "identify_gaps"
     MANUAL_REVIEW = "manual_review"
+    NOTIFY_DECISION = "notify_decision"  # Retryable bridge decision delivery
 
 
 class QueuedTask(BaseModel):

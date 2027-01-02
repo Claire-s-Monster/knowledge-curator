@@ -3,10 +3,18 @@
 Maps webhook events to task queue operations.
 """
 
+from dataclasses import dataclass
+
 from loguru import logger
 
 from knowledge_curator.core.models import TaskPriority, TaskType
 from knowledge_curator.core.queue import TaskQueue
+from knowledge_curator.database.repository import (
+    Claim,
+    build_review_key,
+    duplicate_reject_payload,
+    reject_notice_key,
+)
 from knowledge_curator.webhooks.models import (
     CurationRequestPayload,
     OutcomePayload,
@@ -14,6 +22,28 @@ from knowledge_curator.webhooks.models import (
     WebhookEvent,
     WebhookEventType,
 )
+
+
+@dataclass(frozen=True)
+class HandleResult:
+    """Outcome of handling a webhook event."""
+
+    task_id: str | None
+    duplicate: bool = False
+
+
+def review_dedupe_key(payload: StagedLearningPayload) -> str:
+    """Build the dedupe key for a staged learning.
+
+    Uses the stable original learning id (content["id"], str or non-bool int,
+    stripped) when present, else falls back to the stripped staged entry_id.
+    Namespaced by normalised source (stripped, lowercased, default
+    session-intelligence). The key is a JSON array, so delimiters inside any
+    part cannot collide with another key.
+    """
+    return build_review_key(
+        payload.source, payload.content, payload.entry_id, payload.revision
+    )
 
 
 class WebhookHandlers:
@@ -27,14 +57,14 @@ class WebhookHandlers:
         """
         self.task_queue = task_queue
 
-    async def handle_event(self, event: WebhookEvent) -> str:
+    async def handle_event(self, event: WebhookEvent) -> HandleResult:
         """Route event to appropriate handler.
 
         Args:
             event: Webhook event to handle.
 
         Returns:
-            Task ID of created task.
+            HandleResult with the task ID (existing task for duplicates).
 
         Raises:
             ValueError: If event type is unknown.
@@ -51,16 +81,30 @@ class WebhookHandlers:
 
         return await handler(event)
 
-    async def _handle_learning_staged(self, event: WebhookEvent) -> str:
+    async def _handle_learning_staged(self, event: WebhookEvent) -> HandleResult:
         """Handle learning.staged events.
 
-        Creates a review_staged_entry task with HIGH priority.
+        Creates a review_staged_entry task with HIGH priority, unless the same
+        learning was already claimed (see review_dedupe_key), in which case no
+        task is created and the existing task ID is returned as a duplicate.
+
+        The claim and the task insert are one isolated transaction. A
+        duplicate whose entry_id differs from the claim's recorded canonical
+        entry gets a persisted, enqueue-once reject notice (delivered by the
+        worker with normal retry/DLQ) before the webhook is acknowledged.
+
+        Claims are permanent per revision: a corrected learning under the same
+        id is not re-reviewed, because session-intelligence learning dicts
+        change on every use (success_count, last_used), so content-hash keys
+        would recreate the flood. A legitimate re-review starts only when the
+        bridge reopens the entry and stages it with a higher revision, which
+        claims a new key and gets its own decision and delivery key.
 
         Args:
             event: Webhook event.
 
         Returns:
-            Task ID.
+            HandleResult with task ID and duplicate flag.
         """
         payload = StagedLearningPayload.model_validate(event.payload)
 
@@ -69,22 +113,58 @@ class WebhookHandlers:
             f"source={payload.source}"
         )
 
-        task_id = await self.task_queue.enqueue(
-            task_type=TaskType.REVIEW_STAGED,
-            payload={
+        key = review_dedupe_key(payload)
+        task_id, claim = await self.task_queue.enqueue_if_unclaimed(
+            TaskType.REVIEW_STAGED,
+            key,
+            {
                 "entry_id": payload.entry_id,
                 "content": payload.content,
                 "source": payload.source,
                 "session_id": payload.session_id,
                 "metadata": payload.metadata,
+                "revision": payload.revision,
                 "webhook_id": event.webhook_id,
             },
             priority=TaskPriority.HIGH,
         )
+        if claim is not None:
+            logger.info(f"Duplicate learning.staged for {key}; existing task {task_id}")
+            await self._queue_duplicate_reject(payload, claim)
 
-        return task_id
+        return HandleResult(task_id=task_id, duplicate=claim is not None)
 
-    async def _handle_outcome_reported(self, event: WebhookEvent) -> str:
+    async def _queue_duplicate_reject(
+        self, payload: StagedLearningPayload, claim: Claim
+    ) -> None:
+        """Persist a one-time bridge rejection for a re-staged duplicate.
+
+        Rejects only when the claim's canonical entry is known and differs
+        from this entry (a plain redelivery of the canonical entry, or an
+        unknown canonical entry, is never rejected).
+        """
+        entry_id = payload.entry_id.strip()
+        if claim.entry_id is None:
+            logger.warning(
+                f"Duplicate entry {entry_id} left undecided: canonical entry "
+                f"of task {claim.task_id} is unknown"
+            )
+            return
+        if claim.entry_id == entry_id:
+            return
+
+        _, existing = await self.task_queue.enqueue_if_unclaimed(
+            TaskType.NOTIFY_DECISION,
+            reject_notice_key(entry_id, payload.revision),
+            duplicate_reject_payload(
+                entry_id, claim.entry_id, payload.content.get("id"), payload.revision
+            ),
+            priority=TaskPriority.HIGH,
+        )
+        if existing is None:
+            logger.info(f"Queued duplicate rejection for entry {entry_id}")
+
+    async def _handle_outcome_reported(self, event: WebhookEvent) -> HandleResult:
         """Handle outcome.reported events.
 
         Creates a process_feedback task with NORMAL priority.
@@ -115,9 +195,9 @@ class WebhookHandlers:
             priority=TaskPriority.NORMAL,
         )
 
-        return task_id
+        return HandleResult(task_id=task_id)
 
-    async def _handle_curation_requested(self, event: WebhookEvent) -> str:
+    async def _handle_curation_requested(self, event: WebhookEvent) -> HandleResult:
         """Handle curation.requested events (manual review).
 
         Creates a manual_review task with priority based on request.
@@ -155,4 +235,4 @@ class WebhookHandlers:
             priority=priority,
         )
 
-        return task_id
+        return HandleResult(task_id=task_id)
